@@ -15,8 +15,9 @@ coverage/
 /data/*.db-shm
 /data/recordings/
 /data/temp_analysis/
+/data/analysis_temp/
 temp_analysis/
 **/temp_analysis/
 *analysis_proxy*.mp4
 *.fc26_proxy.mp4
-
+/public/assets/aistudio/
