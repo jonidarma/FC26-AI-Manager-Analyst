@@ -45,6 +45,7 @@ import {
   resolveEvidenceFrameFilePath,
 } from './server/services/videoPreprocessingService.ts';
 import { isMediaPathError } from './shared/recordingStorage.ts';
+import { SAFE_IDENTIFIER_PATTERN, TRUSTED_FOLDER_KINDS } from './shared/ipcContracts.ts';
 import type { CapabilityProbeType, CatalogDatasetType, VideoAnalysisMode } from './src/types/domain.ts';
 
 const IS_DESKTOP_MODE = process.env.FC26_DESKTOP_MODE === '1';
@@ -1466,20 +1467,29 @@ async function startServer() {
     createNewSessionSubdir: z.boolean().default(true),
   });
 
+  const safeStorageIdSchema = z.string().regex(SAFE_IDENTIFIER_PATTERN);
+
   const resolveTrustedFolderSchema = z.object({
-    kind: z.enum([
-      'storage_root',
-      'legacy_recordings_root',
-      'match',
-      'first_half',
-      'second_half',
-      'evidence',
-      'diagnostics',
-      'ai_analysis',
-    ]),
-    matchId: z.string().uuid().optional(),
-    sessionId: z.string().uuid().optional(),
+    kind: z.enum(TRUSTED_FOLDER_KINDS),
+    matchId: safeStorageIdSchema.optional(),
+    sessionId: safeStorageIdSchema.optional(),
   });
+
+  const resolveSessionStorageSchema = z.object({
+    sessionId: safeStorageIdSchema,
+    matchId: safeStorageIdSchema.optional(),
+  });
+
+  const resolveSegmentPlaybackSchema = z
+    .object({
+      segmentId: safeStorageIdSchema.optional(),
+      sessionId: safeStorageIdSchema.optional(),
+      matchId: safeStorageIdSchema.optional(),
+      filePath: z.string().min(1).max(1024).optional(),
+    })
+    .refine((v) => Boolean(v.segmentId || v.filePath), {
+      message: 'Either segmentId or filePath is required.',
+    });
 
   app.get('/api/storage/info', (_req, res) => {
     try {
@@ -1541,25 +1551,66 @@ async function startServer() {
     }
   });
 
+  const mapStorageErrorStatus = (err: unknown): number => {
+    if (!isMediaPathError(err)) return 400;
+    if (err.code === 'MEDIA_PATH_SECURITY_VIOLATION') return 403;
+    if (err.code === 'MEDIA_FILE_NOT_FOUND') return 404;
+    if (err.code === 'RECORDING_SESSION_MISMATCH') return 409;
+    return 400;
+  };
+
   app.post('/api/storage/resolve-trusted-folder', (req, res) => {
     const parsed = resolveTrustedFolderSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       return res.status(400).json({
         error: 'Invalid trusted folder resolution payload',
+        code: 'INVALID_REQUEST',
         details: parsed.error.flatten(),
       });
     }
     try {
       return res.json(recordingMediaResolver.resolveTrustedFolderPath(parsed.data));
     } catch (err) {
-      const status =
-        isMediaPathError(err) && err.code === 'MEDIA_PATH_SECURITY_VIOLATION'
-          ? 403
-          : isMediaPathError(err) && err.code === 'MEDIA_FILE_NOT_FOUND'
-            ? 404
-            : 400;
-      return res.status(status).json({
+      return res.status(mapStorageErrorStatus(err)).json({
         error: err instanceof Error ? err.message : 'Failed to resolve trusted folder',
+        code: isMediaPathError(err) ? err.code : undefined,
+      });
+    }
+  });
+
+  app.post('/api/storage/resolve-session', (req, res) => {
+    const parsed = resolveSessionStorageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Invalid recording session resolution payload',
+        code: 'INVALID_REQUEST',
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      return res.json(recordingMediaResolver.resolveRecordingSessionStorage(parsed.data));
+    } catch (err) {
+      return res.status(mapStorageErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to resolve recording session storage',
+        code: isMediaPathError(err) ? err.code : undefined,
+      });
+    }
+  });
+
+  app.post('/api/storage/resolve-segment', (req, res) => {
+    const parsed = resolveSegmentPlaybackSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Invalid recording segment playback payload',
+        code: 'INVALID_REQUEST',
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      return res.json(recordingMediaResolver.resolveRecordingSegmentForPlayback(parsed.data));
+    } catch (err) {
+      return res.status(mapStorageErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to resolve recording segment',
         code: isMediaPathError(err) ? err.code : undefined,
       });
     }

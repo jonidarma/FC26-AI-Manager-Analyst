@@ -36,9 +36,17 @@ import {
   isMediaPathError,
   MediaPathError,
   scrubSecretsFromMetadata,
+  scrubSecretsFromText,
   toPortableRelativePath,
+  writeJsonAtomic,
   type MatchRecordingStoragePlan,
 } from '../shared/recordingStorage';
+import {
+  validateExportSessionDiagnosticsRequest,
+  validateSafeIdentifier,
+  type ExportSessionDiagnosticsRequest,
+  type ExportSessionDiagnosticsResponse,
+} from '../shared/ipcContracts';
 
 const ALLOWED_TRANSITIONS: Record<CaptureManifest['status'], Array<CaptureManifest['status']>> = {
   recording: ['paused', 'finalizing', 'recovered', 'failed', 'discarded'],
@@ -54,12 +62,8 @@ const ALLOWED_TRANSITIONS: Record<CaptureManifest['status'], Array<CaptureManife
 const MAX_DIAGNOSTIC_LOG_BYTES = 512 * 1024; // 512 KB cap per session diagnostics.jsonl
 const MAX_GLOBAL_LOG_BYTES = 2 * 1024 * 1024; // 2 MB cap for global capture-diagnostics.log
 
-function sanitizePathSegment(raw: string, label: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 96 || !/^[a-zA-Z0-9_-]+$/.test(trimmed)) {
-    throw new Error(`Invalid ${label} identifier: must contain only alphanumeric, underscore, or hyphen characters.`);
-  }
-  return trimmed;
+function sanitizePathSegment(raw: unknown, label: string): string {
+  return validateSafeIdentifier(raw, label);
 }
 
 export class CaptureSessionEngine {
@@ -285,6 +289,168 @@ export class CaptureSessionEngine {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Exports a sanitized diagnostics JSON bundle for a validated session/match request (or system-level).
+   * - Validates payload via shared ExportSessionDiagnosticsRequest contract (rejects nested objects/invalid IDs)
+   * - Enforces match/session ownership when both matchId and sessionId are provided
+   * - Discovers both Legacy v1 (manifest.json) and Structured v2 (recording-manifest.json) sessions
+   * - Never mutates, moves, or recreates historical recording directories
+   * - Strips all API keys, Bearer tokens, cookies, and authentication headers via atomic scrubbed write
+   */
+  public exportSessionDiagnosticsBundle(
+    rawRequest: ExportSessionDiagnosticsRequest | unknown,
+    context?: {
+      platform?: NodeJS.Platform;
+      isPackaged?: boolean;
+      backendLogPath?: string | null;
+      capabilities?: unknown;
+      activeTelemetry?: unknown;
+      fallbackSessionId?: string | null;
+      authoritativeResolution?: Record<string, unknown> | null;
+      verifiedMatchIdForSession?: string | null;
+      extraDiagnostics?: Record<string, unknown> | null;
+    }
+  ): ExportSessionDiagnosticsResponse {
+    const validated = validateExportSessionDiagnosticsRequest(rawRequest);
+    const requestedSessionId = validated.sessionId;
+    const requestedMatchId = validated.matchId;
+
+    const targetSessionId =
+      requestedSessionId ??
+      (context?.fallbackSessionId && typeof context.fallbackSessionId === 'string'
+        ? validateSafeIdentifier(context.fallbackSessionId, 'sessionId')
+        : undefined);
+
+    if (
+      requestedSessionId &&
+      requestedMatchId &&
+      context?.verifiedMatchIdForSession &&
+      context.verifiedMatchIdForSession !== requestedMatchId
+    ) {
+      throw new MediaPathError(
+        'RECORDING_SESSION_MISMATCH',
+        `Session "${requestedSessionId}" belongs to a different match and cannot be exported for match "${requestedMatchId}".`,
+        {
+          sessionId: requestedSessionId,
+          requestedMatchId,
+          actualMatchId: context.verifiedMatchIdForSession,
+        }
+      );
+    }
+
+    let manifest: CaptureManifest | null = null;
+    let manifestPath: string | null = null;
+    let sessionEventLogTail: string[] | null = null;
+    let sessionDiagnosticsSummary: unknown = null;
+
+    if (targetSessionId) {
+      manifestPath = requestedMatchId
+        ? this.getManifestPath(requestedMatchId, targetSessionId)
+        : this.findManifestPathBySessionId(targetSessionId);
+
+      if (manifestPath && fs.existsSync(manifestPath)) {
+        manifest = this.loadSessionManifest(targetSessionId, requestedMatchId);
+      } else if (requestedMatchId) {
+        // Also check if session exists under another match so ownership mismatch is explicitly rejected
+        const anyManifestPath = this.findManifestPathBySessionId(targetSessionId);
+        if (anyManifestPath && fs.existsSync(anyManifestPath)) {
+          manifest = this.loadSessionManifest(targetSessionId, requestedMatchId);
+        }
+      }
+
+      if (manifest) {
+        if (requestedMatchId && manifest.matchId !== requestedMatchId) {
+          throw new MediaPathError(
+            'RECORDING_SESSION_MISMATCH',
+            `Session "${targetSessionId}" belongs to match "${manifest.matchId}", not "${requestedMatchId}".`,
+            {
+              sessionId: targetSessionId,
+              requestedMatchId,
+              actualMatchId: manifest.matchId,
+            }
+          );
+        }
+
+        const logPath = this.getSessionDiagnosticsLogPath(manifest.matchId, manifest.sessionId);
+        if (fs.existsSync(logPath)) {
+          try {
+            const confinedLog = canonicalizeAndContainPath(logPath, this.getAllowedRoots(), {
+              requireExists: true,
+              requireFile: true,
+            });
+            const rawLog = fs.readFileSync(confinedLog, 'utf8');
+            sessionEventLogTail = rawLog
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .slice(-120)
+              .map((line) => scrubSecretsFromText(line));
+          } catch {
+            sessionEventLogTail = null;
+          }
+        }
+
+        const summaryCandidates = [
+          manifest.diagnosticsSummaryPath,
+          this.getSessionDiagnosticsSummaryPath(manifest.matchId, manifest.sessionId),
+        ].filter((p): p is string => Boolean(p && p.trim()));
+
+        for (const candidate of summaryCandidates) {
+          try {
+            const confinedSummary = canonicalizeAndContainPath(candidate, this.getAllowedRoots(), {
+              requireExists: true,
+              requireFile: true,
+            });
+            sessionDiagnosticsSummary = scrubSecretsFromMetadata(
+              JSON.parse(fs.readFileSync(confinedSummary, 'utf8'))
+            );
+            break;
+          } catch {
+            // optional summary file absent or unreadable
+          }
+        }
+      }
+    }
+
+    const diagDir = this.getGlobalDiagnosticsDir();
+    const safeFileToken = targetSessionId ?? requestedMatchId ?? 'system';
+    const fileName = `fc26-diagnostics-${safeFileToken}-${Date.now()}.json`;
+    const exportPath = canonicalizeAndContainPath(path.join(diagDir, fileName), [diagDir], {
+      allowEqualRoot: false,
+    });
+
+    const exportData: Record<string, unknown> = {
+      schemaVersion: 'fc26-diagnostics-export-v2',
+      exportedAt: new Date().toISOString(),
+      platform: context?.platform ?? process.platform,
+      isPackaged: Boolean(context?.isPackaged),
+      requestedSessionId: requestedSessionId ?? null,
+      requestedMatchId: requestedMatchId ?? null,
+      resolvedSessionId: manifest?.sessionId ?? targetSessionId ?? null,
+      resolvedMatchId: manifest?.matchId ?? requestedMatchId ?? null,
+      storageLayoutVersion: manifest?.storageLayoutVersion ?? null,
+      manifestFound: Boolean(manifest),
+      backendLogPath: context?.backendLogPath ?? null,
+      capabilities: context?.capabilities ?? null,
+      activeTelemetry: context?.activeTelemetry ?? null,
+      authoritativeResolution: context?.authoritativeResolution ?? null,
+      manifest,
+      sessionDiagnosticsSummary,
+      sessionEventLogTail,
+      ...(context?.extraDiagnostics ? { extraDiagnostics: context.extraDiagnostics } : {}),
+    };
+
+    writeJsonAtomic(exportPath, exportData);
+
+    return {
+      exported: true,
+      path: exportPath,
+      directory: diagDir,
+      sessionId: manifest?.sessionId ?? targetSessionId ?? null,
+      matchId: manifest?.matchId ?? requestedMatchId ?? null,
+      storageLayoutVersion: manifest?.storageLayoutVersion ?? null,
+    };
   }
 
   public resolveSafeMediaPath(filePath: string, requireMp4 = true): string {
@@ -514,18 +680,30 @@ export class CaptureSessionEngine {
   }
 
   public loadSessionManifest(sessionId: string, matchId?: string): CaptureManifest | null {
-    const manifestPath = matchId
-      ? this.getManifestPath(matchId, sessionId)
-      : this.findManifestPathBySessionId(sessionId);
+    const safeSessionId = sanitizePathSegment(sessionId, 'sessionId');
+    const safeMatchId = matchId !== undefined ? sanitizePathSegment(matchId, 'matchId') : undefined;
+
+    const manifestPath = safeMatchId
+      ? this.getManifestPath(safeMatchId, safeSessionId)
+      : this.findManifestPathBySessionId(safeSessionId);
     if (!manifestPath || !fs.existsSync(manifestPath)) return null;
 
+    let raw: Partial<CaptureManifest>;
     try {
-      const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Partial<CaptureManifest>;
-      if (!raw.sessionId || !raw.matchId || !raw.half) return null;
-      return this.normalizeLegacyManifest(raw, manifestPath);
+      raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Partial<CaptureManifest>;
     } catch {
       return null;
     }
+
+    if (!raw.sessionId || !raw.matchId || !raw.half) return null;
+    if (safeMatchId && raw.matchId !== safeMatchId) {
+      throw new MediaPathError(
+        'RECORDING_SESSION_MISMATCH',
+        `Recording session "${safeSessionId}" belongs to match "${raw.matchId}", not "${safeMatchId}".`,
+        { sessionId: safeSessionId, requestedMatchId: safeMatchId, actualMatchId: raw.matchId }
+      );
+    }
+    return this.normalizeLegacyManifest(raw, manifestPath);
   }
 
   private normalizeLegacyManifest(

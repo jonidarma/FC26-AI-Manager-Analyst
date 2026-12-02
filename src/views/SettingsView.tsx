@@ -30,6 +30,7 @@ import type {
   TacticalCatalogItem,
   VideoAnalysisMode,
 } from '../types/domain';
+import { formatActionableErrorMessage } from '../../shared/ipcContracts';
 
 type SettingsTab = 'capture' | 'ai' | 'catalog' | 'database';
 type UsageLogSortKey = 'timestamp' | 'model' | 'stage' | 'tokens' | 'cost' | 'status';
@@ -73,6 +74,7 @@ export function SettingsView() {
   const [captureDraft, setCaptureDraft] = useState(settings?.capture ?? null);
   const [aiDraft, setAiDraft] = useState<AiSettings | null>(settings?.ai ?? null);
   const [saving, setSaving] = useState(false);
+  const [openingStorageFolder, setOpeningStorageFolder] = useState(false);
   const [savedAiTimestamp, setSavedAiTimestamp] = useState<string | null>(null);
 
   // Phase 3.0.3 Dynamic Gemini Discovery, Separate Probes, Model Health & Budget Summary
@@ -656,20 +658,25 @@ export function SettingsView() {
                 {isNativeElectron ? (
                   <button
                     type="button"
+                    disabled={openingStorageFolder}
                     onClick={async () => {
+                      if (openingStorageFolder) return;
+                      setOpeningStorageFolder(true);
                       try {
                         await desktopBridge.openTrustedFolder({ kind: 'storage_root' });
                       } catch (err) {
                         notify(
                           'error',
-                          err instanceof Error ? err.message : 'Failed to open storage folder'
+                          formatActionableErrorMessage(err, 'Failed to open storage folder.')
                         );
+                      } finally {
+                        setOpeningStorageFolder(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-emerald-500/45 bg-emerald-600/15 hover:bg-emerald-600/25 text-[12px] text-emerald-200 font-medium"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-emerald-500/45 bg-emerald-600/15 hover:bg-emerald-600/25 text-[12px] text-emerald-200 font-medium disabled:opacity-50"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
-                    Open Storage Folder
+                    {openingStorageFolder ? 'Opening...' : 'Open Storage Folder'}
                   </button>
                 ) : (
                   <span className="text-[11px] font-mono text-[#7D8798]">

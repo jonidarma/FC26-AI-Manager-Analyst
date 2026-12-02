@@ -83,11 +83,24 @@ import type {
   TacticalVisionCatalogResponse,
   TacticalVisionRecord,
   ThreeLayerTacticalEvaluation,
+  ExportSessionDiagnosticsRequest,
+  ExportSessionDiagnosticsResponse,
+  OpenDiagnosticsFolderRequest,
+  OpenFolderResponse,
+  OpenRecordingSegmentRequest,
+  OpenSegmentResponse,
+  OpenTrustedFolderRequest,
   TrustedFolderKind,
   VideoAnalysisMode,
   VisionOptimizationMode,
   VisionOptimizationResult,
 } from '../types/domain';
+import {
+  validateExportSessionDiagnosticsRequest,
+  validateOpenDiagnosticsFolderRequest,
+  validateOpenRecordingSegmentRequest,
+  validateOpenTrustedFolderRequest,
+} from '../../shared/ipcContracts';
 
 interface ElectronBackendConnection {
   baseUrl: string;
@@ -168,18 +181,15 @@ interface ElectronPreloadApi {
   getDiskSpace: (targetDir: string) => Promise<DiskSpaceInfo>;
   getRecoverableSessions: () => Promise<RecoverableSessionSummary[]>;
   recoverSession: (sessionId: string) => Promise<RecoveryExecutionResult>;
-  openRecordingSegment: (filePath: string) => Promise<{ opened: boolean; path: string }>;
-  openSessionFolder: (folderPath: string) => Promise<{ opened: boolean; path: string }>;
-  openTrustedFolder: (payload: {
-    kind: TrustedFolderKind;
-    matchId?: string;
-    sessionId?: string;
-  }) => Promise<{ opened: boolean; path: string }>;
-  openDiagnosticsFolder: () => Promise<{ opened: boolean; path: string }>;
-  exportSessionDiagnostics: (payload?: {
-    sessionId?: string;
-    matchId?: string;
-  }) => Promise<{ exported: boolean; path: string }>;
+  openRecordingSegment: (
+    request: string | OpenRecordingSegmentRequest
+  ) => Promise<OpenSegmentResponse>;
+  openSessionFolder: (folderPath: string) => Promise<OpenFolderResponse>;
+  openTrustedFolder: (payload: OpenTrustedFolderRequest) => Promise<OpenFolderResponse>;
+  openDiagnosticsFolder: (payload?: OpenDiagnosticsFolderRequest) => Promise<OpenFolderResponse>;
+  exportSessionDiagnostics: (
+    payload?: ExportSessionDiagnosticsRequest
+  ) => Promise<ExportSessionDiagnosticsResponse>;
   minimizeWindow: () => Promise<void>;
   isTransportPortReady: (sessionId: string) => boolean;
   sendRecordingChunk: (sessionId: string, chunk: ArrayBuffer | Uint8Array) => RecordingChunkSendResult;
@@ -232,6 +242,17 @@ class DesktopBridgeService {
   private apiBaseUrl = '';
   private apiToken: string | null = null;
   private authPromise: Promise<void> | null = null;
+  private inFlightDesktopActions = new Map<string, Promise<unknown>>();
+
+  private runDeduplicatedDesktopAction<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const existing = this.inFlightDesktopActions.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+    const promise = action().finally(() => {
+      this.inFlightDesktopActions.delete(key);
+    });
+    this.inFlightDesktopActions.set(key, promise);
+    return promise;
+  }
 
   public isElectron(): boolean {
     return typeof window !== 'undefined' && typeof window.fc26Desktop !== 'undefined';
@@ -521,21 +542,30 @@ class DesktopBridgeService {
     return () => undefined;
   }
 
-  public async openDiagnosticsFolder(): Promise<{ opened: boolean; path: string }> {
+  public async openDiagnosticsFolder(
+    payload?: OpenDiagnosticsFolderRequest
+  ): Promise<OpenFolderResponse> {
     if (!this.isElectron() || !window.fc26Desktop) {
       throw new Error('Opening local diagnostics folder requires the Windows Electron desktop application.');
     }
-    return window.fc26Desktop.openDiagnosticsFolder();
+    const validated = validateOpenDiagnosticsFolderRequest(payload);
+    const key = `openDiagnosticsFolder:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
+    return this.runDeduplicatedDesktopAction(key, () =>
+      window.fc26Desktop!.openDiagnosticsFolder(validated)
+    );
   }
 
-  public async exportSessionDiagnostics(payload?: {
-    sessionId?: string;
-    matchId?: string;
-  }): Promise<{ exported: boolean; path: string }> {
+  public async exportSessionDiagnostics(
+    payload?: ExportSessionDiagnosticsRequest
+  ): Promise<ExportSessionDiagnosticsResponse> {
     if (!this.isElectron() || !window.fc26Desktop) {
       throw new Error('Exporting local capture diagnostics requires the Windows Electron desktop application.');
     }
-    return window.fc26Desktop.exportSessionDiagnostics(payload);
+    const validated = validateExportSessionDiagnosticsRequest(payload);
+    const key = `exportSessionDiagnostics:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
+    return this.runDeduplicatedDesktopAction(key, () =>
+      window.fc26Desktop!.exportSessionDiagnostics(validated)
+    );
   }
 
   public async getDiskSpace(targetDir: string): Promise<DiskSpaceInfo> {
@@ -565,31 +595,41 @@ class DesktopBridgeService {
     return window.fc26Desktop.recoverSession(sessionId);
   }
 
-  public async openRecordingSegment(filePath: string): Promise<{ opened: boolean; path: string }> {
+  public async openRecordingSegment(
+    request: string | OpenRecordingSegmentRequest
+  ): Promise<OpenSegmentResponse> {
     if (!this.isElectron() || !window.fc26Desktop) {
       throw new Error('Local recording playback requires the Windows Electron desktop application.');
     }
-    return window.fc26Desktop.openRecordingSegment(filePath);
+    const validated = validateOpenRecordingSegmentRequest(request);
+    const key = `openRecordingSegment:${validated.segmentId ?? validated.filePath ?? ''}`;
+    return this.runDeduplicatedDesktopAction(key, () =>
+      window.fc26Desktop!.openRecordingSegment(validated)
+    );
   }
 
-  public async openSessionFolder(folderPath: string): Promise<{ opened: boolean; path: string }> {
+  public async openSessionFolder(folderPath: string): Promise<OpenFolderResponse> {
     if (!this.isElectron() || !window.fc26Desktop) {
       throw new Error('Opening local folders requires the Windows Electron desktop application.');
     }
-    return window.fc26Desktop.openSessionFolder(folderPath);
+    const trimmed = typeof folderPath === 'string' ? folderPath.trim() : '';
+    const key = `openSessionFolder:${trimmed}`;
+    return this.runDeduplicatedDesktopAction(key, () =>
+      window.fc26Desktop!.openSessionFolder(trimmed)
+    );
   }
 
-  public async openTrustedFolder(payload: {
-    kind: TrustedFolderKind;
-    matchId?: string;
-    sessionId?: string;
-  }): Promise<{ opened: boolean; path: string }> {
+  public async openTrustedFolder(payload: OpenTrustedFolderRequest): Promise<OpenFolderResponse> {
     if (!this.isElectron() || !window.fc26Desktop) {
       throw new Error(
         'Opening local recording folders in File Explorer requires the Windows Electron desktop application.'
       );
     }
-    return window.fc26Desktop.openTrustedFolder(payload);
+    const validated = validateOpenTrustedFolderRequest(payload);
+    const key = `openTrustedFolder:${validated.kind}:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
+    return this.runDeduplicatedDesktopAction(key, () =>
+      window.fc26Desktop!.openTrustedFolder(validated)
+    );
   }
 
   public async minimizeWindow(): Promise<boolean> {

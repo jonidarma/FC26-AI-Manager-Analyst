@@ -25,6 +25,7 @@
     "test:phase301": "tsx scripts/phase301-tests/test-phase301.ts",
     "test:phase302": "tsx scripts/phase302-tests/test-phase302.ts",
     "test:phase303": "tsx scripts/phase303-tests/test-phase303.ts",
+    "test:phase304a": "tsx scripts/phase304-tests/test-phase304a.ts",
     "import:fc26": "tsx scripts/data-import/import-all.ts",
     "catalog:reconcile": "tsx scripts/data-import/reconcile-catalog.ts",
     "preview": "vite preview",

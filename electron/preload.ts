@@ -10,6 +10,12 @@
  *   guaranteeing zero silent chunk drops and returning structured diagnostic results.
  */
 import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  ExportSessionDiagnosticsRequest,
+  OpenDiagnosticsFolderRequest,
+  OpenRecordingSegmentRequest,
+  OpenTrustedFolderRequest,
+} from '../shared/ipcContracts';
 
 export interface RecordingChunkSendResult {
   ok: boolean;
@@ -146,28 +152,16 @@ contextBridge.exposeInMainWorld('fc26Desktop', {
   getDiskSpace: (targetDir: string) => ipcRenderer.invoke('capture:disk-space', targetDir),
   getRecoverableSessions: () => ipcRenderer.invoke('capture:get-recoverable-sessions'),
   recoverSession: (sessionId: string) => ipcRenderer.invoke('capture:recover-session', sessionId),
-  openRecordingSegment: (filePath: string) => ipcRenderer.invoke('capture:open-segment', filePath),
+  openRecordingSegment: (req: string | OpenRecordingSegmentRequest) =>
+    ipcRenderer.invoke('capture:open-segment', req),
   openSessionFolder: (folderPath: string) =>
     ipcRenderer.invoke('capture:open-session-folder', folderPath),
-  openTrustedFolder: (payload: {
-    kind:
-      | 'storage_root'
-      | 'legacy_recordings_root'
-      | 'career_root'
-      | 'match_root'
-      | 'first_half'
-      | 'second_half'
-      | 'session_dir'
-      | 'evidence_frames'
-      | 'ai_analysis'
-      | 'diagnostics';
-    matchId?: string;
-    sessionId?: string;
-  }) => ipcRenderer.invoke('capture:open-trusted-folder', payload),
-  openDiagnosticsFolder: (sessionId?: string, matchId?: string) =>
-    ipcRenderer.invoke('capture:open-diagnostics-folder', { sessionId, matchId }),
-  exportSessionDiagnostics: (sessionId?: string, matchId?: string) =>
-    ipcRenderer.invoke('capture:export-diagnostics', { sessionId, matchId }),
+  openTrustedFolder: (payload: OpenTrustedFolderRequest) =>
+    ipcRenderer.invoke('capture:open-trusted-folder', payload),
+  openDiagnosticsFolder: (payload?: OpenDiagnosticsFolderRequest) =>
+    ipcRenderer.invoke('capture:open-diagnostics-folder', payload ?? {}),
+  exportSessionDiagnostics: (payload?: ExportSessionDiagnosticsRequest) =>
+    ipcRenderer.invoke('capture:export-diagnostics', payload ?? {}),
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
 
   isTransportPortReady: (sessionId: string): boolean => {

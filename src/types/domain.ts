@@ -2417,15 +2417,18 @@ export interface MatchAnalysisBundle {
 // Phase 3.0.1 — Structured Career Mode Recording Storage & Path Resolution
 // ============================================================
 
-export type TrustedFolderKind =
-  | 'storage_root'
-  | 'legacy_recordings_root'
-  | 'match'
-  | 'first_half'
-  | 'second_half'
-  | 'evidence'
-  | 'diagnostics'
-  | 'ai_analysis';
+export type {
+  ExportSessionDiagnosticsRequest,
+  ExportSessionDiagnosticsResponse,
+  OpenDiagnosticsFolderRequest,
+  OpenFolderResponse,
+  OpenRecordingSegmentRequest,
+  OpenSegmentResponse,
+  OpenTrustedFolderRequest,
+  ResolvedSegmentPlaybackResult,
+  TrustedFolderKind,
+  TrustedFolderResolutionResult,
+} from '../../shared/ipcContracts';
 
 export interface MatchRecordingStoragePreview {
   appStorageRoot: string;

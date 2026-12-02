@@ -608,8 +608,22 @@ export function fromPortableRelativePath(relativePath: string, trustedRoot: stri
 }
 
 const FORBIDDEN_SECRET_KEY_RE =
-  /^(api_?key|gemini_?api_?key|bearer|auth_?token|session_?token|access_?token|secret|password|authorization|credentials?)$/i;
-const SECRET_VALUE_PATTERN_RE = /\b(AIza[0-9A-Za-z_-]{20,}|Bearer\s+[0-9A-Za-z._-]{16,})\b/;
+  /^(api_?key|gemini_?api_?key|x[-_]?api[-_]?key|x[-_]?goog[-_]?api[-_]?key|bearer|auth_?token|api_?token|session_?token|session_?api_?token|fc26_?api_?token|access_?token|refresh_?token|secret|password|authorization|cookie|set[-_]?cookie|credentials?)$/i;
+const SECRET_VALUE_PATTERN_RE =
+  /\b(AIza[0-9A-Za-z_-]{20,}|Bearer\s+[0-9A-Za-z._-]{16,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,})\b/gi;
+const HEADER_SECRET_LINE_RE =
+  /((?:authorization|x-goog-api-key|x-api-key|cookie|set-cookie)\s*[:=]\s*)([^\r\n,;]+)/gi;
+const QUERY_API_KEY_RE = /([?&](?:key|api_key|apikey|token|access_token)=)([^&\s]+)/gi;
+
+/**
+ * Scrubs secret-looking token strings, API keys, and authentication headers from any string.
+ */
+export function scrubSecretsFromText(input: string): string {
+  return input
+    .replace(HEADER_SECRET_LINE_RE, '$1[REDACTED]')
+    .replace(QUERY_API_KEY_RE, '$1[REDACTED]')
+    .replace(SECRET_VALUE_PATTERN_RE, '[REDACTED]');
+}
 
 /**
  * Recursively scrubs secret keys or secret-looking token strings from exported JSON artifacts.
@@ -617,7 +631,8 @@ const SECRET_VALUE_PATTERN_RE = /\b(AIza[0-9A-Za-z_-]{20,}|Bearer\s+[0-9A-Za-z._
 export function scrubSecretsFromMetadata<T>(input: T): T {
   if (input === null || input === undefined) return input;
   if (typeof input === 'string') {
-    if (SECRET_VALUE_PATTERN_RE.test(input)) {
+    const scrubbed = scrubSecretsFromText(input);
+    if (scrubbed !== input) {
       return '[REDACTED]' as unknown as T;
     }
     return input;

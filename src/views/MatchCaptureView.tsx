@@ -28,11 +28,13 @@ import type {
   DiskSpaceInfo,
   MatchSessionWithSegments,
   MatchStorageFoldersInfo,
+  OpenRecordingSegmentRequest,
   RecoverableSessionSummary,
   RecoveryExecutionResult,
   TrustedFolderKind,
   VideoAnalysisMode,
 } from '../types/domain';
+import { formatActionableErrorMessage } from '../../shared/ipcContracts';
 
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return 'Unavailable in Browser Preview';
@@ -74,6 +76,7 @@ export function MatchCaptureView() {
   const [loadingSources, setLoadingSources] = useState(false);
   const [diskInfo, setDiskInfo] = useState<DiskSpaceInfo | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [pendingDesktopAction, setPendingDesktopAction] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showPipelineDiagnostics, setShowPipelineDiagnostics] = useState(false);
   const [inspectedRecoveryId, setInspectedRecoveryId] = useState<string | null>(null);
@@ -354,28 +357,44 @@ export function MatchCaptureView() {
     }
   }
 
-  async function handleOpenDiagnosticsFolder() {
+  async function handleOpenDiagnosticsFolder(opts?: { sessionId?: string; matchId?: string }) {
+    const actionKey = `diag-folder:${opts?.sessionId ?? 'global'}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
-      const res = await desktopBridge.openDiagnosticsFolder();
+      const res = await desktopBridge.openDiagnosticsFolder(opts);
       if (!res.opened) {
         notify('error', 'Diagnostics folder is unavailable or could not be opened.');
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to open diagnostics folder');
+      notify('error', formatActionableErrorMessage(err, 'Failed to open diagnostics folder.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
-  async function handleExportDiagnostics(sessionId?: string | null) {
+  async function handleExportDiagnostics(
+    sessionId?: string | null,
+    matchIdOverride?: string | null
+  ) {
+    const resolvedSessionId = sessionId ?? undefined;
+    const resolvedMatchId =
+      matchIdOverride ?? (resolvedSessionId ? undefined : selectedMatch?.id ?? undefined);
+    const actionKey = `export-diag:${resolvedSessionId ?? resolvedMatchId ?? 'system'}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
       const res = await desktopBridge.exportSessionDiagnostics({
-        sessionId: sessionId ?? undefined,
-        matchId: selectedMatch?.id ?? undefined,
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(resolvedMatchId ? { matchId: resolvedMatchId } : {}),
       });
       if (res.exported) {
         notify('success', `Exported sanitized diagnostics bundle to ${res.path}`);
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to export diagnostics');
+      notify('error', formatActionableErrorMessage(err, 'Failed to export diagnostics.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
@@ -426,11 +445,16 @@ export function MatchCaptureView() {
     }
   }
 
-  async function handleOpenSegment(filePath: string) {
+  async function handleOpenSegment(request: OpenRecordingSegmentRequest) {
+    const actionKey = `open-seg:${request.segmentId ?? request.filePath ?? ''}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
-      await desktopBridge.openRecordingSegment(filePath);
+      await desktopBridge.openRecordingSegment(request);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to open recording segment');
+      notify('error', formatActionableErrorMessage(err, 'Failed to open recording segment.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
@@ -438,6 +462,9 @@ export function MatchCaptureView() {
     kind: TrustedFolderKind,
     opts?: { matchId?: string; sessionId?: string }
   ) {
+    const actionKey = `open-folder:${kind}:${opts?.matchId ?? ''}:${opts?.sessionId ?? ''}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
       await desktopBridge.openTrustedFolder({
         kind,
@@ -445,7 +472,9 @@ export function MatchCaptureView() {
         sessionId: opts?.sessionId,
       });
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to open recording folder');
+      notify('error', formatActionableErrorMessage(err, 'Failed to open recording folder.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
@@ -952,6 +981,7 @@ export function MatchCaptureView() {
                     (recordingTelemetry.sessionId || matchStorageFolders?.matchFolderExists) && (
                       <button
                         type="button"
+                        disabled={pendingDesktopAction !== null}
                         onClick={() =>
                           void handleOpenTrustedFolder(
                             recordingTelemetry.sessionId
@@ -965,7 +995,7 @@ export function MatchCaptureView() {
                             }
                           )
                         }
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7]"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7] disabled:opacity-50"
                       >
                         <FolderOpen className="w-3 h-3" />
                         Open Recording Folder
@@ -1179,19 +1209,34 @@ export function MatchCaptureView() {
                   <div className="flex items-center gap-2 text-[11px]">
                     <button
                       type="button"
+                      disabled={pendingDesktopAction === 'diag-folder:global'}
                       onClick={() => void handleOpenDiagnosticsFolder()}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.24] text-[#C5CCD7]"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.24] text-[#C5CCD7] disabled:opacity-50"
                     >
                       <FolderOpen className="w-3 h-3" />
-                      Open Diagnostics Folder
+                      {pendingDesktopAction === 'diag-folder:global'
+                        ? 'Opening...'
+                        : 'Open Diagnostics Folder'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleExportDiagnostics(recordingTelemetry.sessionId)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#C5CCD7]"
+                      disabled={
+                        pendingDesktopAction ===
+                        `export-diag:${recordingTelemetry.sessionId ?? selectedMatch?.id ?? 'system'}`
+                      }
+                      onClick={() =>
+                        void handleExportDiagnostics(
+                          recordingTelemetry.sessionId,
+                          recordingTelemetry.matchId ?? selectedMatch?.id
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#C5CCD7] disabled:opacity-50"
                     >
                       <Download className="w-3 h-3" />
-                      Export Diagnostics
+                      {pendingDesktopAction ===
+                      `export-diag:${recordingTelemetry.sessionId ?? selectedMatch?.id ?? 'system'}`
+                        ? 'Exporting...'
+                        : 'Export Diagnostics'}
                     </button>
                   </div>
                 )}
@@ -1385,16 +1430,23 @@ export function MatchCaptureView() {
                           {isNativeElectron && (
                             <button
                               type="button"
-                              onClick={() => void handleExportDiagnostics(sess.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7]"
+                              disabled={pendingDesktopAction === `export-diag:${sess.id}`}
+                              onClick={() => void handleExportDiagnostics(sess.id, sess.matchId)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7] disabled:opacity-50"
                             >
                               <Download className="w-3.5 h-3.5" />
-                              Diagnostics
+                              {pendingDesktopAction === `export-diag:${sess.id}`
+                                ? 'Exporting...'
+                                : 'Diagnostics'}
                             </button>
                           )}
                           {isNativeElectron && (sess.outputDirectory || sess.sessionDirectory) && (
                             <button
                               type="button"
+                              disabled={
+                                pendingDesktopAction ===
+                                `open-folder:${sess.half === 'second_half' ? 'second_half' : 'first_half'}:${sess.matchId}:${sess.id}`
+                              }
                               onClick={() =>
                                 void handleOpenTrustedFolder(
                                   sess.half === 'second_half' ? 'second_half' : 'first_half',
@@ -1404,10 +1456,13 @@ export function MatchCaptureView() {
                                   }
                                 )
                               }
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7]"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7] disabled:opacity-50"
                             >
                               <FolderOpen className="w-3.5 h-3.5" />
-                              Open Recording Folder
+                              {pendingDesktopAction ===
+                              `open-folder:${sess.half === 'second_half' ? 'second_half' : 'first_half'}:${sess.matchId}:${sess.id}`
+                                ? 'Opening...'
+                                : 'Open Recording Folder'}
                             </button>
                           )}
                           {isNativeElectron && (
@@ -1464,10 +1519,20 @@ export function MatchCaptureView() {
                                   (seg.status === 'finalized' || seg.status === 'recovered') && (
                                     <button
                                       type="button"
-                                      onClick={() => void handleOpenSegment(seg.filePath)}
-                                      className="px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/60 text-white text-[11px]"
+                                      disabled={pendingDesktopAction === `open-seg:${seg.id}`}
+                                      onClick={() =>
+                                        void handleOpenSegment({
+                                          segmentId: seg.id,
+                                          sessionId: sess.id,
+                                          matchId: sess.matchId,
+                                          filePath: seg.filePath,
+                                        })
+                                      }
+                                      className="px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/60 text-white text-[11px] disabled:opacity-50"
                                     >
-                                      Play Segment
+                                      {pendingDesktopAction === `open-seg:${seg.id}`
+                                        ? 'Opening...'
+                                        : 'Play Segment'}
                                     </button>
                                   )}
                               </div>

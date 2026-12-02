@@ -4,6 +4,7 @@ import {
   INITIAL_RECORDING_TELEMETRY,
   recordingController,
 } from '../services/recordingController';
+import { formatActionableErrorMessage } from '../../shared/ipcContracts';
 import type {
   ApiUsageLog,
   ApplicationSettings,
@@ -140,22 +141,72 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const dirtyGuardRef = useRef<DirtyStateGuard | null>(null);
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigationPrompt | null>(null);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const recentToastAtRef = useRef<Map<string, number>>(new Map());
+  const activeToastsRef = useRef<ToastMessage[]>([]);
 
   const registerDirtyGuard = useCallback((guard: DirtyStateGuard | null) => {
     dirtyGuardRef.current = guard;
   }, []);
 
   const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      activeToastsRef.current = next;
+      return next;
+    });
   }, []);
 
-  const notify = useCallback((tone: ToastMessage['tone'], text: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    setToasts((prev) => [...prev, { id, tone, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
-  }, []);
+  const notify = useCallback(
+    (tone: ToastMessage['tone'], rawText: string) => {
+      const normalizedText =
+        tone === 'error'
+          ? formatActionableErrorMessage(rawText, 'Operation failed.')
+          : rawText.trim() || 'Notification';
+      const dedupeKey = `${tone}:${normalizedText.toLowerCase()}`;
+      const now = Date.now();
+
+      const existingActive = activeToastsRef.current.find(
+        (t) => `${t.tone}:${t.text.toLowerCase()}` === dedupeKey
+      );
+      if (existingActive) {
+        // Refresh auto-dismiss timer without spawning a duplicate banner
+        const existingTimer = toastTimersRef.current.get(existingActive.id);
+        if (existingTimer !== undefined) {
+          window.clearTimeout(existingTimer);
+        }
+        const refreshedTimer = window.setTimeout(() => {
+          dismissToast(existingActive.id);
+        }, 4500);
+        toastTimersRef.current.set(existingActive.id, refreshedTimer);
+        recentToastAtRef.current.set(dedupeKey, now);
+        return;
+      }
+
+      const lastShown = recentToastAtRef.current.get(dedupeKey) ?? 0;
+      if (now - lastShown < 2500) {
+        return;
+      }
+      recentToastAtRef.current.set(dedupeKey, now);
+
+      const id = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+      setToasts((prev) => {
+        const next = [...prev, { id, tone, text: normalizedText }].slice(-4);
+        activeToastsRef.current = next;
+        return next;
+      });
+      const timer = window.setTimeout(() => {
+        dismissToast(id);
+      }, 4500);
+      toastTimersRef.current.set(id, timer);
+    },
+    [dismissToast]
+  );
 
   const refreshRecordingData = useCallback(async (clubIdOverride?: string | null) => {
     try {

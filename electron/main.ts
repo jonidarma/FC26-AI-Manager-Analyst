@@ -62,6 +62,18 @@ import {
   toPortableRelativePath,
   type MatchRecordingStoragePlan,
 } from '../shared/recordingStorage';
+import {
+  validateExportSessionDiagnosticsRequest,
+  validateOpenDiagnosticsFolderRequest,
+  validateOpenRecordingSegmentRequest,
+  validateOpenTrustedFolderRequest,
+  type ExportSessionDiagnosticsRequest,
+  type OpenDiagnosticsFolderRequest,
+  type OpenRecordingSegmentRequest,
+  type OpenTrustedFolderRequest,
+  type ResolvedSegmentPlaybackResult,
+  type TrustedFolderResolutionResult,
+} from '../shared/ipcContracts';
 
 const FC26_WINDOW_PATTERN = /ea\s*sports\s*fc\s*26|\bfc\s*26\b|\bfc26\b/i;
 const APP_OWN_WINDOW_PATTERN = /fc26\s*ai\s*manager/i;
@@ -153,10 +165,31 @@ interface ActiveRecordingState {
   lastFfmpegPid: number | null;
   lastKnownOutputFileBytes: number;
   rendererDiagnostics: RendererCaptureDiagnostics;
+  // Phase 3.0.4A: accurate per-segment start timestamps for newly recorded segments
+  segmentStartedAtByIndex: Map<number, string>;
 }
 
 let activeRecording: ActiveRecordingState | null = null;
 let lastCompletedTelemetry: RecordingTelemetry | null = null;
+
+// Single-flight IPC concurrency guard to prevent duplicate folder-open / diagnostics-export requests
+const pendingDesktopActions = new Set<string>();
+
+async function runSingleFlightAction<T>(
+  lockKey: string,
+  busyMessage: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (pendingDesktopActions.has(lockKey)) {
+    throw new Error(busyMessage);
+  }
+  pendingDesktopActions.add(lockKey);
+  try {
+    return await fn();
+  } finally {
+    pendingDesktopActions.delete(lockKey);
+  }
+}
 
 function acquirePowerSaveBlocker(): void {
   if (activePowerSaveBlockerId !== null && powerSaveBlocker.isStarted(activePowerSaveBlockerId)) {
@@ -501,16 +534,32 @@ function resolvePackagedPaths(): {
   };
 }
 
+interface LocalBackendResponse<T> {
+  ok: boolean;
+  statusCode: number;
+  data: T | null;
+  error: string | null;
+  code: string | null;
+}
+
 /**
  * Authenticated loopback HTTP client for syncing capture state to SQLite exclusively through
  * the local Express backend (never opening a second SQLite handle in Electron Main).
  */
-function localBackendRequest<T = unknown>(
+function localBackendRequestDetailed<T = unknown>(
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
   apiPath: string,
   body?: unknown
-): Promise<T | null> {
-  if (!backendPort) return Promise.resolve(null);
+): Promise<LocalBackendResponse<T>> {
+  if (!backendPort) {
+    return Promise.resolve({
+      ok: false,
+      statusCode: 0,
+      data: null,
+      error: 'Local backend service is not running.',
+      code: 'BACKEND_UNAVAILABLE',
+    });
+  }
   return new Promise((resolve) => {
     const serialized = body !== undefined ? JSON.stringify(body) : undefined;
     const req = http.request(
@@ -538,15 +587,43 @@ function localBackendRequest<T = unknown>(
           raw += chunk;
         });
         res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+          const statusCode = res.statusCode ?? 0;
+          if (statusCode >= 200 && statusCode < 300) {
             try {
-              resolve(raw ? (JSON.parse(raw) as T) : null);
+              resolve({
+                ok: true,
+                statusCode,
+                data: raw ? (JSON.parse(raw) as T) : null,
+                error: null,
+                code: null,
+              });
             } catch {
-              resolve(null);
+              resolve({
+                ok: true,
+                statusCode,
+                data: null,
+                error: null,
+                code: null,
+              });
             }
           } else {
-            console.warn(`[capture-sync] ${method} ${apiPath} failed (${res.statusCode}): ${raw}`);
-            resolve(null);
+            let parsedErr: string | null = null;
+            let parsedCode: string | null = null;
+            try {
+              const errJson = raw ? (JSON.parse(raw) as { error?: string; code?: string }) : null;
+              parsedErr = typeof errJson?.error === 'string' ? errJson.error : null;
+              parsedCode = typeof errJson?.code === 'string' ? errJson.code : null;
+            } catch {
+              // ignore non-JSON error body
+            }
+            console.warn(`[capture-sync] ${method} ${apiPath} failed (${statusCode}): ${raw}`);
+            resolve({
+              ok: false,
+              statusCode,
+              data: null,
+              error: parsedErr ?? `Local storage service returned HTTP ${statusCode}.`,
+              code: parsedCode,
+            });
           }
         });
       }
@@ -554,11 +631,23 @@ function localBackendRequest<T = unknown>(
 
     req.on('error', (err) => {
       console.warn(`[capture-sync] ${method} ${apiPath} network error: ${err.message}`);
-      resolve(null);
+      resolve({
+        ok: false,
+        statusCode: 0,
+        data: null,
+        error: `Local storage service connection failed: ${err.message}`,
+        code: 'BACKEND_NETWORK_ERROR',
+      });
     });
     req.on('timeout', () => {
       req.destroy();
-      resolve(null);
+      resolve({
+        ok: false,
+        statusCode: 0,
+        data: null,
+        error: 'Local storage service request timed out.',
+        code: 'BACKEND_TIMEOUT',
+      });
     });
 
     if (serialized) {
@@ -566,6 +655,15 @@ function localBackendRequest<T = unknown>(
     }
     req.end();
   });
+}
+
+async function localBackendRequest<T = unknown>(
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT',
+  apiPath: string,
+  body?: unknown
+): Promise<T | null> {
+  const res = await localBackendRequestDetailed<T>(method, apiPath, body);
+  return res.ok ? res.data : null;
 }
 
 async function syncSessionToBackend(manifest: CaptureManifest): Promise<void> {
@@ -1040,7 +1138,18 @@ async function verifyAndRecordSegment(
       ? await computeFileSha256(finalFilePath)
       : null;
 
-  const now = new Date().toISOString();
+  const endedAtMs = Date.now();
+  const now = new Date(endedAtMs).toISOString();
+  const trackedStartIso = state.segmentStartedAtByIndex.get(segmentIndex);
+  let resolvedSegmentStartedAt = trackedStartIso ?? state.manifest.startedAt;
+  if (!trackedStartIso && finalProbe.durationSeconds > 0) {
+    const sessionStartMs = Date.parse(state.manifest.startedAt);
+    const derivedStartMs = endedAtMs - Math.round(finalProbe.durationSeconds * 1000);
+    const clampedMs = Number.isFinite(sessionStartMs)
+      ? Math.max(sessionStartMs, derivedStartMs)
+      : derivedStartMs;
+    resolvedSegmentStartedAt = new Date(clampedMs).toISOString();
+  }
   const segmentRecord: CaptureManifestSegment = {
     index: segmentIndex,
     fileName: finalFileName,
@@ -1048,7 +1157,7 @@ async function verifyAndRecordSegment(
     relativeMediaPath,
     originalFileName,
     displayFileName,
-    startedAt: state.manifest.startedAt,
+    startedAt: resolvedSegmentStartedAt,
     endedAt: now,
     durationSeconds: finalProbe.durationSeconds,
     sizeBytes: finalProbe.sizeBytes,
@@ -1087,6 +1196,9 @@ function spawnFfmpegForActiveSession(
   const segmentListPath = captureEngine.getSegmentListPath(state.matchId, state.sessionId);
 
   state.currentSegmentIndex = startIdx;
+  if (!state.segmentStartedAtByIndex.has(startIdx)) {
+    state.segmentStartedAtByIndex.set(startIdx, new Date().toISOString());
+  }
   state.expectedFfmpegClose = false;
   state.ffmpegStatus = 'starting';
 
@@ -1113,6 +1225,9 @@ function spawnFfmpegForActiveSession(
       },
       onActiveSegmentChanged: (segIndex) => {
         state.currentSegmentIndex = segIndex;
+        if (!state.segmentStartedAtByIndex.has(segIndex)) {
+          state.segmentStartedAtByIndex.set(segIndex, new Date().toISOString());
+        }
         broadcastTelemetry();
       },
       onProgress: (progress) => {
@@ -1963,6 +2078,7 @@ function registerIpcHandlers(): void {
         lastFfmpegPid: null,
         lastKnownOutputFileBytes: 0,
         rendererDiagnostics: { ...EMPTY_RENDERER_DIAGNOSTICS },
+        segmentStartedAtByIndex: new Map([[1, manifest.startedAt]]),
       };
 
       activeRecording = state;
@@ -2272,145 +2388,269 @@ function registerIpcHandlers(): void {
     return result;
   });
 
-  ipcMain.handle('capture:open-segment', async (event, filePath: string) => {
-    assertAuthorizedSender(event.sender);
-    if (!captureEngine || typeof filePath !== 'string') {
-      throw new Error('Invalid media segment path.');
+  ipcMain.handle(
+    'capture:open-segment',
+    async (event, rawPayload: string | OpenRecordingSegmentRequest) => {
+      assertAuthorizedSender(event.sender);
+      if (!captureEngine) {
+        throw new Error('Capture engine unavailable.');
+      }
+      const validated = validateOpenRecordingSegmentRequest(rawPayload);
+      const lockKey = `open-segment:${validated.segmentId ?? validated.filePath ?? 'unknown'}`;
+
+      return runSingleFlightAction(
+        lockKey,
+        'Already opening this recording segment. Please wait.',
+        async () => {
+          const allowedRoots = captureEngine!.getAllowedRoots();
+          let resolvedMediaPath: string | null = null;
+
+          const backendRes = await localBackendRequestDetailed<ResolvedSegmentPlaybackResult>(
+            'POST',
+            '/api/storage/resolve-segment',
+            validated
+          );
+
+          if (backendRes.ok && backendRes.data?.resolvedPath) {
+            resolvedMediaPath = backendRes.data.resolvedPath;
+          } else if (backendRes.statusCode >= 400 && backendRes.statusCode < 500) {
+            throw new Error(
+              backendRes.error ||
+                'Recording segment file could not be found on disk for this session.'
+            );
+          } else if (validated.filePath) {
+            // Backend unreachable fallback — still strictly confined and verified as existing .mp4
+            resolvedMediaPath = captureEngine!.resolveSafeMediaPath(validated.filePath, true);
+          }
+
+          if (!resolvedMediaPath) {
+            throw new Error(
+              backendRes.error ||
+                'Recording segment file could not be resolved. Original metadata has been preserved.'
+            );
+          }
+
+          const safePath = canonicalizeAndContainPath(resolvedMediaPath, allowedRoots, {
+            requireExists: true,
+            requireFile: true,
+          });
+          if (path.extname(safePath).toLowerCase() !== '.mp4') {
+            throw new Error('Only verified .mp4 recording segments can be opened.');
+          }
+
+          const errMsg = await shell.openPath(safePath);
+          if (errMsg) {
+            throw new Error(`Failed to open recording segment: ${errMsg}`);
+          }
+          return { opened: true, path: safePath };
+        }
+      );
     }
-    const safePath = captureEngine.resolveSafeMediaPath(filePath, true);
-    const errMsg = await shell.openPath(safePath);
-    if (errMsg) {
-      throw new Error(`Failed to open recording segment: ${errMsg}`);
-    }
-    return { opened: true, path: safePath };
-  });
+  );
 
   ipcMain.handle('capture:open-session-folder', async (event, folderPath: string) => {
     assertAuthorizedSender(event.sender);
-    if (!captureEngine || typeof folderPath !== 'string') {
+    if (!captureEngine || typeof folderPath !== 'string' || !folderPath.trim()) {
       throw new Error('Invalid session folder path.');
     }
-    const safeFolder = captureEngine.resolveSafeSessionFolder(folderPath);
-    const errMsg = await shell.openPath(safeFolder);
-    if (errMsg) {
-      throw new Error(`Failed to open session folder: ${errMsg}`);
-    }
-    return { opened: true, path: safeFolder };
+    const lockKey = `open-session-folder:${folderPath.trim()}`;
+    return runSingleFlightAction(
+      lockKey,
+      'Already opening this recording folder in File Explorer.',
+      async () => {
+        const safeFolder = captureEngine!.resolveSafeSessionFolder(folderPath);
+        const errMsg = await shell.openPath(safeFolder);
+        if (errMsg) {
+          throw new Error(`Failed to open session folder: ${errMsg}`);
+        }
+        return { opened: true, path: safeFolder };
+      }
+    );
   });
 
   ipcMain.handle(
     'capture:open-trusted-folder',
-    async (
-      event,
-      payload: {
-        kind:
-          | 'storage_root'
-          | 'legacy_recordings_root'
-          | 'career_root'
-          | 'match_root'
-          | 'first_half'
-          | 'second_half'
-          | 'session_dir'
-          | 'evidence_frames'
-          | 'ai_analysis'
-          | 'diagnostics';
-        matchId?: string;
-        sessionId?: string;
-      }
-    ) => {
+    async (event, rawPayload: OpenTrustedFolderRequest) => {
       assertAuthorizedSender(event.sender);
-      if (!captureEngine || !payload || typeof payload.kind !== 'string') {
-        throw new Error('Invalid trusted folder request.');
+      if (!captureEngine) {
+        throw new Error('Capture engine unavailable.');
       }
 
-      const allowedRoots = captureEngine.getAllowedRoots();
-      let resolvedTarget: string | null = null;
+      const validated = validateOpenTrustedFolderRequest(rawPayload);
+      const lockKey = `open-trusted-folder:${validated.kind}:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
 
-      if (payload.kind === 'storage_root') {
-        resolvedTarget = userDataRootGlobal || captureEngine.appStorageRoot;
-      } else if (payload.kind === 'legacy_recordings_root') {
-        resolvedTarget = recordingsRootDirGlobal || captureEngine.rootDir;
-      } else {
-        const res = await localBackendRequest<{ folderPath?: string }>(
-          'POST',
-          '/api/storage/resolve-trusted-folder',
-          {
-            kind: payload.kind,
-            ...(payload.matchId ? { matchId: validateSafeId(payload.matchId, 'matchId') } : {}),
-            ...(payload.sessionId
-              ? { sessionId: validateSafeId(payload.sessionId, 'sessionId') }
-              : {}),
+      return runSingleFlightAction(
+        lockKey,
+        'Already opening the requested recording folder. Please wait.',
+        async () => {
+          const allowedRoots = captureEngine!.getAllowedRoots();
+          let resolvedTarget: string | null = null;
+          let storageLayoutVersion: 1 | 2 | undefined;
+
+          if (validated.kind === 'storage_root') {
+            resolvedTarget = userDataRootGlobal || captureEngine!.appStorageRoot;
+          } else if (validated.kind === 'legacy_recordings_root') {
+            resolvedTarget = recordingsRootDirGlobal || captureEngine!.rootDir;
+          } else {
+            const backendRes = await localBackendRequestDetailed<TrustedFolderResolutionResult>(
+              'POST',
+              '/api/storage/resolve-trusted-folder',
+              validated
+            );
+
+            if (!backendRes.ok) {
+              throw new Error(
+                backendRes.error ||
+                  'Requested recording folder does not exist on disk for this match or session.'
+              );
+            }
+
+            resolvedTarget = backendRes.data?.resolvedPath ?? backendRes.data?.folderPath ?? null;
+            storageLayoutVersion = backendRes.data?.storageLayoutVersion ?? undefined;
           }
-        );
-        resolvedTarget = res?.folderPath ?? null;
-      }
 
-      if (!resolvedTarget) {
-        throw new Error('Requested recording folder does not exist yet for this match or session.');
-      }
+          if (!resolvedTarget) {
+            throw new Error(
+              'Requested recording folder does not exist on disk for this match or session. Existing metadata has been preserved.'
+            );
+          }
 
-      const safeFolder = canonicalizeAndContainPath(resolvedTarget, allowedRoots, {
-        requireExists: true,
-        requireDirectory: true,
-        allowEqualRoot: true,
-      });
+          const safeFolder = canonicalizeAndContainPath(resolvedTarget, allowedRoots, {
+            requireExists: true,
+            requireDirectory: true,
+            allowEqualRoot: true,
+          });
 
-      const errMsg = await shell.openPath(safeFolder);
-      if (errMsg) {
-        throw new Error(`Failed to open folder in Explorer: ${errMsg}`);
-      }
-      return { opened: true, path: safeFolder };
+          const errMsg = await shell.openPath(safeFolder);
+          if (errMsg) {
+            throw new Error(`Failed to open folder in File Explorer: ${errMsg}`);
+          }
+          return {
+            opened: true,
+            path: safeFolder,
+            ...(storageLayoutVersion ? { storageLayoutVersion } : {}),
+          };
+        }
+      );
     }
   );
 
-  ipcMain.handle('capture:open-diagnostics-folder', async (event) => {
-    assertAuthorizedSender(event.sender);
-    if (!captureEngine) throw new Error('Capture engine unavailable.');
-    const diagDir = captureEngine.getGlobalDiagnosticsDir();
-    fs.mkdirSync(diagDir, { recursive: true });
-    const errMsg = await shell.openPath(diagDir);
-    if (errMsg) {
-      throw new Error(`Failed to open diagnostics folder: ${errMsg}`);
+  ipcMain.handle(
+    'capture:open-diagnostics-folder',
+    async (event, rawPayload?: OpenDiagnosticsFolderRequest) => {
+      assertAuthorizedSender(event.sender);
+      if (!captureEngine) throw new Error('Capture engine unavailable.');
+
+      const validated = validateOpenDiagnosticsFolderRequest(rawPayload);
+      const lockKey = `open-diagnostics-folder:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
+
+      return runSingleFlightAction(
+        lockKey,
+        'Already opening the diagnostics folder. Please wait.',
+        async () => {
+          const allowedRoots = captureEngine!.getAllowedRoots();
+          let targetDir = captureEngine!.getGlobalDiagnosticsDir();
+
+          if (validated.sessionId || validated.matchId) {
+            const backendRes = await localBackendRequestDetailed<TrustedFolderResolutionResult>(
+              'POST',
+              '/api/storage/resolve-trusted-folder',
+              {
+                kind: 'diagnostics',
+                ...(validated.matchId ? { matchId: validated.matchId } : {}),
+                ...(validated.sessionId ? { sessionId: validated.sessionId } : {}),
+              }
+            );
+            if (backendRes.ok && (backendRes.data?.resolvedPath || backendRes.data?.folderPath)) {
+              targetDir = backendRes.data.resolvedPath ?? backendRes.data.folderPath;
+            } else if (backendRes.code === 'RECORDING_SESSION_MISMATCH') {
+              throw new Error(
+                backendRes.error || 'Requested session does not belong to the specified match.'
+              );
+            }
+          }
+
+          if (targetDir === captureEngine!.getGlobalDiagnosticsDir()) {
+            fs.mkdirSync(targetDir, { recursive: true });
+          }
+
+          const safeDir = canonicalizeAndContainPath(targetDir, allowedRoots, {
+            requireExists: true,
+            requireDirectory: true,
+            allowEqualRoot: true,
+          });
+          const errMsg = await shell.openPath(safeDir);
+          if (errMsg) {
+            throw new Error(`Failed to open diagnostics folder: ${errMsg}`);
+          }
+          return { opened: true, path: safeDir };
+        }
+      );
     }
-    return { opened: true, path: diagDir };
-  });
+  );
 
   ipcMain.handle(
     'capture:export-diagnostics',
-    async (event, payload: { sessionId?: string; matchId?: string }) => {
+    async (event, rawPayload?: ExportSessionDiagnosticsRequest) => {
       assertAuthorizedSender(event.sender);
       if (!captureEngine) throw new Error('Capture engine unavailable.');
-      const targetSessionId = payload?.sessionId || activeRecording?.sessionId || lastCompletedTelemetry?.sessionId;
-      const diagDir = captureEngine.getGlobalDiagnosticsDir();
-      fs.mkdirSync(diagDir, { recursive: true });
 
-      const exportData: Record<string, unknown> = {
-        exportedAt: new Date().toISOString(),
-        platform: process.platform,
-        isPackaged: app.isPackaged,
-        backendLogPath: backendLogPathGlobal || null,
-        capabilities: cachedProbe?.capabilities ?? null,
-        activeTelemetry: activeRecording ? buildActiveTelemetry(activeRecording) : lastCompletedTelemetry,
-        manifest: null,
-        sessionEventLogTail: null,
-      };
+      const validated = validateExportSessionDiagnosticsRequest(rawPayload);
+      const lockKey = `export-diagnostics:${validated.matchId ?? ''}:${validated.sessionId ?? ''}`;
 
-      if (targetSessionId) {
-        const manifest = captureEngine.loadSessionManifest(targetSessionId, payload?.matchId);
-        if (manifest) {
-          exportData.manifest = manifest;
-          const logPath = captureEngine.getSessionDiagnosticsLogPath(manifest.matchId, manifest.sessionId);
-          if (fs.existsSync(logPath)) {
-            const rawLog = fs.readFileSync(logPath, 'utf8');
-            exportData.sessionEventLogTail = rawLog.split(/\r?\n/).slice(-120);
+      return runSingleFlightAction(
+        lockKey,
+        'A diagnostics export is already in progress. Please wait for it to finish.',
+        async () => {
+          let authoritativeResolution: Record<string, unknown> | null = null;
+          let verifiedMatchIdForSession: string | null = null;
+
+          if (validated.sessionId) {
+            const sessionRes = await localBackendRequestDetailed<{
+              sessionId: string;
+              matchId: string;
+              half: 'first_half' | 'second_half';
+              storageLayoutVersion: 1 | 2;
+              resolvedDirectory: string | null;
+              directoryExists: boolean;
+              resolutionStrategy: string;
+              manifestPath: string | null;
+              manifestExists: boolean;
+              expectedSegmentCount: number;
+              existingSegmentCount: number;
+              missingMediaFiles: string[];
+            }>('POST', '/api/storage/resolve-session', {
+              sessionId: validated.sessionId,
+              ...(validated.matchId ? { matchId: validated.matchId } : {}),
+            });
+
+            if (sessionRes.code === 'RECORDING_SESSION_MISMATCH') {
+              throw new Error(
+                sessionRes.error ||
+                  'Requested session does not belong to the specified match and cannot be exported.'
+              );
+            }
+            if (sessionRes.ok && sessionRes.data) {
+              authoritativeResolution = sessionRes.data;
+              verifiedMatchIdForSession = sessionRes.data.matchId;
+            }
           }
-        }
-      }
 
-      const fileName = `fc26-diagnostics-${targetSessionId ?? 'system'}-${Date.now()}.json`;
-      const exportPath = path.join(diagDir, fileName);
-      fs.writeFileSync(exportPath, JSON.stringify(exportData, null, 2), 'utf8');
-      return { exported: true, path: exportPath };
+          return captureEngine!.exportSessionDiagnosticsBundle(validated, {
+            platform: process.platform,
+            isPackaged: app.isPackaged,
+            backendLogPath: backendLogPathGlobal || null,
+            capabilities: cachedProbe?.capabilities ?? null,
+            activeTelemetry: activeRecording
+              ? buildActiveTelemetry(activeRecording)
+              : lastCompletedTelemetry,
+            fallbackSessionId:
+              activeRecording?.sessionId ?? lastCompletedTelemetry?.sessionId ?? null,
+            authoritativeResolution,
+            verifiedMatchIdForSession,
+          });
+        }
+      );
     }
   );
 

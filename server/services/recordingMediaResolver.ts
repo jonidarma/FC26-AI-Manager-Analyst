@@ -21,12 +21,16 @@ import {
   type MatchRecordingStoragePlan,
 } from '../../shared/recordingStorage.ts';
 import type {
+  ResolvedSegmentPlaybackResult,
+  TrustedFolderKind,
+  TrustedFolderResolutionResult,
+} from '../../shared/ipcContracts.ts';
+import type {
   MatchRecordingStoragePreview,
   MatchSession,
   MatchStorageFoldersInfo,
   RecordingSegment,
   StorageOverviewInfo,
-  TrustedFolderKind,
 } from '../../src/types/domain.ts';
 import {
   getDb,
@@ -1348,54 +1352,81 @@ export function getMatchStorageFoldersInfo(matchId: string): MatchStorageFolders
   }
 
   // Legacy v1 match: derive folders from match_sessions or <legacyRecordingsRoot>/<matchId>
+  // Prefer existing directories on disk (and verified/completed sessions) so a newer failed/empty
+  // attempt never masks an existing verified Legacy v1 recording folder.
   const sessions = db
     .prepare(
-      `SELECT id, half, output_directory, session_directory
+      `SELECT id, half, status, integrity_status, output_directory, session_directory
        FROM match_sessions
        WHERE match_id = ?
-       ORDER BY COALESCE(started_at, created_at) DESC`
+       ORDER BY
+         CASE WHEN status IN ('completed', 'recovered', 'partial') THEN 0 ELSE 1 END ASC,
+         COALESCE(started_at, created_at) DESC`
     )
     .all(matchId) as Array<{
     id: string;
     half: 'first_half' | 'second_half';
+    status: string;
+    integrity_status: string | null;
     output_directory: string | null;
     session_directory: string | null;
   }>;
 
-  const firstSession = sessions.find((s) => s.half === 'first_half');
-  const secondSession = sessions.find((s) => s.half === 'second_half');
+  const { dataDir } = resolveDatabaseLocation();
 
-  const resolveLegacySessionDir = (s?: {
-    id: string;
-    output_directory: string | null;
-    session_directory: string | null;
-  }): { path: string | null; exists: boolean } => {
-    if (!s) return { path: null, exists: false };
-    const candidates = [
-      resolveCandidateSessionDir(s.session_directory, appStorageRoot, allowedRoots),
-      resolveCandidateSessionDir(s.output_directory, appStorageRoot, allowedRoots),
-      path.join(legacyRecordingsRoot, matchId, s.id),
-    ];
-    for (const c of candidates) {
-      const checked = checkDir(c);
-      if (checked.exists) return checked;
+  const resolveLegacyHalfDir = (
+    half: 'first_half' | 'second_half'
+  ): { path: string | null; exists: boolean } => {
+    const halfSessions = sessions.filter((s) => s.half === half);
+    let firstCandidate: { path: string | null; exists: boolean } | null = null;
+    for (const s of halfSessions) {
+      const candidates = [
+        resolveCandidateSessionDir(s.session_directory, appStorageRoot, allowedRoots),
+        resolveCandidateSessionDir(s.output_directory, appStorageRoot, allowedRoots),
+        path.join(legacyRecordingsRoot, matchId, s.id),
+        path.join(dataDir, 'recordings', matchId, s.id),
+      ];
+      for (const c of candidates) {
+        const checked = checkDir(c);
+        if (!firstCandidate && checked.path) firstCandidate = checked;
+        if (checked.exists) return checked;
+      }
     }
-    return checkDir(candidates.find(Boolean) ?? null);
+    return firstCandidate ?? { path: null, exists: false };
   };
 
   const legacyMatchDir = checkDir(path.join(legacyRecordingsRoot, matchId));
-  const firstInfo = resolveLegacySessionDir(firstSession);
-  const secondInfo = resolveLegacySessionDir(secondSession);
-  const { dataDir } = resolveDatabaseLocation();
+  const dataDirLegacyMatchDir = checkDir(path.join(dataDir, 'recordings', matchId));
+  const effectiveLegacyMatchDir = legacyMatchDir.exists
+    ? legacyMatchDir
+    : dataDirLegacyMatchDir.exists
+      ? dataDirLegacyMatchDir
+      : legacyMatchDir;
+
+  const firstInfo = resolveLegacyHalfDir('first_half');
+  const secondInfo = resolveLegacyHalfDir('second_half');
   const legacyEvidence = checkDir(path.join(dataDir, 'evidence_frames', matchId));
+
+  // Legacy v1 diagnostics live inside the session folder (diagnostics-summary.json / diagnostics.jsonl)
+  let legacyDiagnostics: { path: string | null; exists: boolean } = { path: null, exists: false };
+  for (const candidateDir of [firstInfo.path, secondInfo.path]) {
+    if (!candidateDir) continue;
+    if (
+      fs.existsSync(path.join(candidateDir, 'diagnostics-summary.json')) ||
+      fs.existsSync(path.join(candidateDir, 'diagnostics.jsonl'))
+    ) {
+      legacyDiagnostics = { path: candidateDir, exists: true };
+      break;
+    }
+  }
 
   return {
     matchId,
     storageLayoutVersion: LEGACY_STORAGE_LAYOUT_VERSION,
     appStorageRoot,
     careerDirectory: null,
-    matchDirectory: legacyMatchDir.path,
-    matchFolderExists: legacyMatchDir.exists,
+    matchDirectory: effectiveLegacyMatchDir.path,
+    matchFolderExists: effectiveLegacyMatchDir.exists,
     firstHalfDirectory: firstInfo.path,
     firstHalfExists: firstInfo.exists,
     secondHalfDirectory: secondInfo.path,
@@ -1404,10 +1435,10 @@ export function getMatchStorageFoldersInfo(matchId: string): MatchStorageFolders
     evidenceFramesExists: legacyEvidence.exists,
     aiAnalysisDirectory: null,
     aiAnalysisExists: false,
-    diagnosticsDirectory: null,
-    diagnosticsExists: false,
-    primaryDisplayPath: legacyMatchDir.exists
-      ? legacyMatchDir.path
+    diagnosticsDirectory: legacyDiagnostics.path,
+    diagnosticsExists: legacyDiagnostics.exists,
+    primaryDisplayPath: effectiveLegacyMatchDir.exists
+      ? effectiveLegacyMatchDir.path
       : firstInfo.exists
         ? firstInfo.path
         : secondInfo.exists
@@ -1416,39 +1447,455 @@ export function getMatchStorageFoldersInfo(matchId: string): MatchStorageFolders
   };
 }
 
+export interface ResolvedSessionStorage {
+  sessionId: string;
+  matchId: string;
+  half: 'first_half' | 'second_half';
+  storageLayoutVersion: 1 | 2;
+  resolvedDirectory: string | null;
+  directoryExists: boolean;
+  resolutionStrategy: string;
+  manifestPath: string | null;
+  manifestExists: boolean;
+  expectedSegmentCount: number;
+  existingSegmentCount: number;
+  missingMediaFiles: string[];
+  segments: Array<{
+    segmentId: string;
+    segmentIndex: number;
+    fileName: string;
+    exists: boolean;
+    resolvedPath: string | null;
+    errorCode?: string;
+  }>;
+}
+
 /**
- * Resolves a trusted folder path strictly by semantic kind + optional matchId/sessionId.
- * Renderer NEVER supplies raw filesystem paths to open in Windows Explorer.
+ * Scans structured v2 Career Mode folders under appStorageRoot for a recording-manifest.json
+ * matching a specific sessionId (and verifying matchId ownership). Read-only; never creates folders.
  */
-export function resolveTrustedFolderPath(input: {
-  kind: TrustedFolderKind;
+function discoverStructuredManifestDirectoryForSession(
+  appStorageRoot: string,
+  sessionId: string,
+  expectedMatchId: string,
+  allowedRoots: string[]
+): { directory: string; manifestPath: string } | null {
+  if (!fs.existsSync(appStorageRoot)) return null;
+  let topEntries: fs.Dirent[];
+  try {
+    topEntries = fs.readdirSync(appStorageRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  for (const careerEntry of topEntries) {
+    if (!careerEntry.isDirectory()) continue;
+    if (!/-Career-Mode(?:\s+\([^)]+\))?$/i.test(careerEntry.name)) continue;
+
+    const careerPath = path.join(appStorageRoot, careerEntry.name);
+    let matchEntries: fs.Dirent[];
+    try {
+      matchEntries = fs.readdirSync(careerPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const matchEntry of matchEntries) {
+      if (!matchEntry.isDirectory()) continue;
+      const matchPath = path.join(careerPath, matchEntry.name);
+      for (const halfFolder of ['First Half', 'Second Half']) {
+        const halfPath = path.join(matchPath, halfFolder);
+        if (!fs.existsSync(halfPath)) continue;
+
+        const candidateDirs = [halfPath];
+        try {
+          const subEntries = fs.readdirSync(halfPath, { withFileTypes: true });
+          for (const sub of subEntries) {
+            if (sub.isDirectory() && /^Session\s+\d+$/i.test(sub.name)) {
+              candidateDirs.push(path.join(halfPath, sub.name));
+            }
+          }
+        } catch {
+          // ignore unreadable subdirs
+        }
+
+        for (const dir of candidateDirs) {
+          const manifestCandidate = path.join(dir, 'recording-manifest.json');
+          if (!fs.existsSync(manifestCandidate)) continue;
+          try {
+            const confinedManifest = canonicalizeAndContainPath(manifestCandidate, allowedRoots, {
+              requireExists: true,
+              requireFile: true,
+            });
+            const raw = JSON.parse(fs.readFileSync(confinedManifest, 'utf8')) as {
+              sessionId?: string;
+              matchId?: string;
+            };
+            if (raw.sessionId === sessionId) {
+              if (raw.matchId && raw.matchId !== expectedMatchId) {
+                throw new MediaPathError(
+                  'RECORDING_SESSION_MISMATCH',
+                  `Manifest for session "${sessionId}" belongs to match "${raw.matchId}", not "${expectedMatchId}".`
+                );
+              }
+              return {
+                directory: path.dirname(confinedManifest),
+                manifestPath: confinedManifest,
+              };
+            }
+          } catch (err) {
+            if (err instanceof MediaPathError && err.code === 'RECORDING_SESSION_MISMATCH') {
+              throw err;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Authoritative Recording Storage Resolver for a recording session.
+ *
+ * Unifies resolution across Legacy v1 (`recordings/{matchId}/{sessionId}/manifest.json`)
+ * and Structured v2 (`{root}/{Career}/{Match}/{Half}[/Session XX]/recording-manifest.json`),
+ * verifies match/session ownership, inspects historical manifest & physical MP4 segment files,
+ * and NEVER moves, deletes, or recreates historical recording directories.
+ */
+export function resolveRecordingSessionStorage(input: {
+  sessionId: string;
   matchId?: string;
-  sessionId?: string;
-}): { resolvedPath: string; exists: boolean } {
+  extraAllowedDirs?: string[];
+}): ResolvedSessionStorage {
+  const db = getDb();
   const appStorageRoot = resolveAppStorageRoot();
   const legacyRecordingsRoot = resolveLegacyRecordingsRoot();
-  const allowedRoots = getAuthoritativeStorageRoots();
+  const { dataDir } = resolveDatabaseLocation();
+  const allowedRoots = getAuthoritativeStorageRoots(input.extraAllowedDirs);
 
-  if (input.kind === 'storage_root') {
-    fs.mkdirSync(appStorageRoot, { recursive: true });
-    const real = canonicalizeFilesystemPath(appStorageRoot);
-    return { resolvedPath: real, exists: fs.existsSync(real) };
+  const row = db
+    .prepare(
+      `SELECT id, match_id, half, storage_layout_version, output_directory,
+              session_directory, match_directory, career_directory
+       FROM match_sessions WHERE id = ?`
+    )
+    .get(input.sessionId) as
+    | {
+        id: string;
+        match_id: string;
+        half: 'first_half' | 'second_half';
+        storage_layout_version: number | null;
+        output_directory: string | null;
+        session_directory: string | null;
+        match_directory: string | null;
+        career_directory: string | null;
+      }
+    | undefined;
+
+  if (!row) {
+    throw new MediaPathError(
+      'MEDIA_FILE_NOT_FOUND',
+      `Recording session "${input.sessionId}" was not found in the local database.`
+    );
   }
 
-  if (input.kind === 'legacy_recordings_root') {
-    fs.mkdirSync(legacyRecordingsRoot, { recursive: true });
-    const real = canonicalizeFilesystemPath(legacyRecordingsRoot);
-    return { resolvedPath: real, exists: fs.existsSync(real) };
+  if (input.matchId && row.match_id !== input.matchId) {
+    throw new MediaPathError(
+      'RECORDING_SESSION_MISMATCH',
+      `Recording session "${input.sessionId}" belongs to match "${row.match_id}", not "${input.matchId}".`,
+      { sessionId: input.sessionId, requestedMatchId: input.matchId, actualMatchId: row.match_id }
+    );
   }
 
-  if (input.sessionId) {
-    const db = getDb();
-    const row = db
+  const segRows = db
+    .prepare(
+      `SELECT id, session_id, match_id, segment_index, file_path, relative_media_path,
+              original_file_name, display_file_name, status
+       FROM recording_segments
+       WHERE session_id = ?
+       ORDER BY segment_index ASC`
+    )
+    .all(row.id) as Array<{
+    id: string;
+    session_id: string;
+    match_id: string;
+    segment_index: number;
+    file_path: string;
+    relative_media_path: string | null;
+    original_file_name: string | null;
+    display_file_name: string | null;
+    status: string;
+  }>;
+
+  const sessionObj = {
+    id: row.id,
+    matchId: row.match_id,
+    half: row.half,
+    outputDirectory: row.output_directory,
+    sessionDirectory: row.session_directory,
+    matchDirectory: row.match_directory,
+    storageLayoutVersion: Number(row.storage_layout_version ?? 1),
+  };
+
+  // Evaluate physical existence of every recorded segment via canonical segment resolver
+  const segmentsInfo: ResolvedSessionStorage['segments'] = [];
+  let segmentDerivedDir: string | null = null;
+  for (const s of segRows) {
+    const label =
+      s.display_file_name ||
+      s.original_file_name ||
+      (s.file_path ? path.basename(s.file_path.replace(/\\/g, '/')) : `segment_${s.segment_index}.mp4`);
+    try {
+      const resolved = resolveRecordingSegmentMediaPath({
+        matchId: row.match_id,
+        expectedHalf: row.half,
+        session: sessionObj,
+        segment: {
+          id: s.id,
+          sessionId: s.session_id,
+          matchId: s.match_id,
+          segmentIndex: s.segment_index,
+          filePath: s.file_path,
+          relativeMediaPath: s.relative_media_path,
+          originalFileName: s.original_file_name,
+          displayFileName: s.display_file_name,
+        },
+        extraAllowedDirs: input.extraAllowedDirs,
+      });
+      if (!segmentDerivedDir) {
+        segmentDerivedDir = resolved.sessionDirectory;
+      }
+      segmentsInfo.push({
+        segmentId: s.id,
+        segmentIndex: s.segment_index,
+        fileName: label,
+        exists: true,
+        resolvedPath: resolved.resolvedPath,
+      });
+    } catch (err) {
+      segmentsInfo.push({
+        segmentId: s.id,
+        segmentIndex: s.segment_index,
+        fileName: label,
+        exists: false,
+        resolvedPath: null,
+        errorCode: err instanceof MediaPathError ? err.code : 'MEDIA_FILE_NOT_FOUND',
+      });
+    }
+  }
+
+  // Build ordered confined candidate session directories (both v2 and v1)
+  const candidates: Array<{ dir: string; strategy: string }> = [];
+  const pushCandidate = (dir: string | null, strategy: string) => {
+    if (!dir) return;
+    const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+    if (!candidates.some((c) => (process.platform === 'win32' ? c.dir.toLowerCase() : c.dir) === key)) {
+      candidates.push({ dir, strategy });
+    }
+  };
+
+  pushCandidate(
+    resolveCandidateSessionDir(row.session_directory, appStorageRoot, allowedRoots),
+    'session_directory'
+  );
+  pushCandidate(
+    resolveCandidateSessionDir(row.output_directory, appStorageRoot, allowedRoots),
+    'output_directory'
+  );
+  if (row.match_directory) {
+    const matchDirAbs = resolveCandidateSessionDir(row.match_directory, appStorageRoot, allowedRoots);
+    if (matchDirAbs) {
+      pushCandidate(path.join(matchDirAbs, getHalfFolderName(row.half)), 'match_half_directory');
+    }
+  }
+  pushCandidate(
+    path.join(legacyRecordingsRoot, row.match_id, row.id),
+    'legacy_recordings_root'
+  );
+  pushCandidate(
+    path.join(dataDir, 'recordings', row.match_id, row.id),
+    'data_dir_recordings_root'
+  );
+  if (segmentDerivedDir) {
+    pushCandidate(segmentDerivedDir, 'segment_parent_directory');
+  }
+
+  let resolvedDirectory: string | null = null;
+  let resolutionStrategy = 'not_found';
+  let manifestPath: string | null = null;
+  let manifestExists = false;
+  let detectedLayout: 1 | 2 = Number(row.storage_layout_version ?? 1) >= 2 ? 2 : 1;
+
+  for (const candidate of candidates) {
+    try {
+      const confined = canonicalizeAndContainPath(candidate.dir, allowedRoots, {
+        requireExists: true,
+        requireDirectory: true,
+        allowEqualRoot: false,
+      });
+      const v2Manifest = path.join(confined, 'recording-manifest.json');
+      const v1Manifest = path.join(confined, 'manifest.json');
+      if (fs.existsSync(v2Manifest)) {
+        manifestPath = v2Manifest;
+        manifestExists = true;
+        detectedLayout = 2;
+      } else if (fs.existsSync(v1Manifest)) {
+        manifestPath = v1Manifest;
+        manifestExists = true;
+        detectedLayout = 1;
+      }
+      resolvedDirectory = confined;
+      resolutionStrategy = candidate.strategy;
+      break;
+    } catch {
+      // try next candidate
+    }
+  }
+
+  // Fallback: scan structured v2 Career Mode directories for a matching recording-manifest.json
+  if (!resolvedDirectory) {
+    const discovered = discoverStructuredManifestDirectoryForSession(
+      appStorageRoot,
+      row.id,
+      row.match_id,
+      allowedRoots
+    );
+    if (discovered) {
+      resolvedDirectory = discovered.directory;
+      manifestPath = discovered.manifestPath;
+      manifestExists = true;
+      detectedLayout = 2;
+      resolutionStrategy = 'structured_manifest_discovery';
+    }
+  }
+
+  // If manifest exists, verify ownership inside manifest JSON as defense-in-depth
+  if (manifestPath && manifestExists) {
+    try {
+      const rawManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        matchId?: string;
+        sessionId?: string;
+      };
+      if (rawManifest.matchId && rawManifest.matchId !== row.match_id) {
+        throw new MediaPathError(
+          'RECORDING_SESSION_MISMATCH',
+          `Manifest on disk belongs to match "${rawManifest.matchId}", conflicting with session ownership "${row.match_id}".`
+        );
+      }
+    } catch (err) {
+      if (err instanceof MediaPathError) throw err;
+      // corrupt manifest JSON is reported via manifestExists while still allowing folder inspection
+    }
+  }
+
+  const missingMediaFiles = segmentsInfo.filter((s) => !s.exists).map((s) => s.fileName);
+
+  return {
+    sessionId: row.id,
+    matchId: row.match_id,
+    half: row.half,
+    storageLayoutVersion: detectedLayout,
+    resolvedDirectory,
+    directoryExists: Boolean(resolvedDirectory),
+    resolutionStrategy,
+    manifestPath,
+    manifestExists,
+    expectedSegmentCount: segmentsInfo.length,
+    existingSegmentCount: segmentsInfo.filter((s) => s.exists).length,
+    missingMediaFiles,
+    segments: segmentsInfo,
+  };
+}
+
+/**
+ * Authoritative playback resolver for Play Segment (`capture:open-segment`).
+ * Routes through the exact same RecordingMediaResolver used by AI Video Analysis so
+ * Legacy v1 (absolute OR relative filePath) and Structured v2 segments resolve identically.
+ */
+export function resolveRecordingSegmentForPlayback(input: {
+  segmentId?: string;
+  sessionId?: string;
+  matchId?: string;
+  filePath?: string;
+  extraAllowedDirs?: string[];
+}): ResolvedSegmentPlaybackResult {
+  const db = getDb();
+  const allowedRoots = getAuthoritativeStorageRoots(input.extraAllowedDirs);
+
+  type SegmentRow = {
+    id: string;
+    session_id: string;
+    match_id: string;
+    segment_index: number;
+    file_path: string;
+    relative_media_path: string | null;
+    original_file_name: string | null;
+    display_file_name: string | null;
+  };
+
+  let segRow: SegmentRow | undefined;
+
+  if (input.segmentId) {
+    segRow = db
       .prepare(
-        `SELECT id, match_id, half, output_directory, session_directory, match_directory
+        `SELECT id, session_id, match_id, segment_index, file_path, relative_media_path,
+                original_file_name, display_file_name
+         FROM recording_segments WHERE id = ?`
+      )
+      .get(input.segmentId) as SegmentRow | undefined;
+    if (!segRow) {
+      throw new MediaPathError(
+        'MEDIA_FILE_NOT_FOUND',
+        `Recording segment "${input.segmentId}" was not found in the database. Metadata has been preserved.`
+      );
+    }
+  } else if (input.sessionId && input.filePath) {
+    const baseName = path.basename(input.filePath.replace(/\\/g, '/'));
+    segRow = db
+      .prepare(
+        `SELECT id, session_id, match_id, segment_index, file_path, relative_media_path,
+                original_file_name, display_file_name
+         FROM recording_segments
+         WHERE session_id = ?
+           AND (file_path = ? OR display_file_name = ? OR original_file_name = ? OR relative_media_path = ?)
+         LIMIT 1`
+      )
+      .get(input.sessionId, input.filePath, baseName, baseName, input.filePath) as
+      | SegmentRow
+      | undefined;
+  } else if (input.filePath) {
+    segRow = db
+      .prepare(
+        `SELECT id, session_id, match_id, segment_index, file_path, relative_media_path,
+                original_file_name, display_file_name
+         FROM recording_segments
+         WHERE file_path = ? OR relative_media_path = ?
+         LIMIT 1`
+      )
+      .get(input.filePath, input.filePath) as SegmentRow | undefined;
+  }
+
+  if (segRow) {
+    if (input.matchId && segRow.match_id !== input.matchId) {
+      throw new MediaPathError(
+        'RECORDING_SESSION_MISMATCH',
+        `Recording segment does not belong to match "${input.matchId}".`
+      );
+    }
+    if (input.sessionId && segRow.session_id !== input.sessionId) {
+      throw new MediaPathError(
+        'RECORDING_SESSION_MISMATCH',
+        `Recording segment does not belong to session "${input.sessionId}".`
+      );
+    }
+
+    const sessRow = db
+      .prepare(
+        `SELECT id, match_id, half, output_directory, session_directory, match_directory, storage_layout_version
          FROM match_sessions WHERE id = ?`
       )
-      .get(input.sessionId) as
+      .get(segRow.session_id) as
       | {
           id: string;
           match_id: string;
@@ -1456,35 +1903,203 @@ export function resolveTrustedFolderPath(input: {
           output_directory: string | null;
           session_directory: string | null;
           match_directory: string | null;
+          storage_layout_version: number | null;
         }
       | undefined;
 
-    if (!row) {
-      throw new MediaPathError('MEDIA_FILE_NOT_FOUND', `Recording session "${input.sessionId}" not found.`);
-    }
-    if (input.matchId && row.match_id !== input.matchId) {
-      throw new MediaPathError('RECORDING_SESSION_MISMATCH', 'Session does not belong to the requested match.');
+    if (!sessRow) {
+      throw new MediaPathError(
+        'MEDIA_FILE_NOT_FOUND',
+        `Parent recording session "${segRow.session_id}" was not found.`
+      );
     }
 
-    const candidates = [
-      resolveCandidateSessionDir(row.session_directory, appStorageRoot, allowedRoots),
-      resolveCandidateSessionDir(row.output_directory, appStorageRoot, allowedRoots),
-      path.join(legacyRecordingsRoot, row.match_id, row.id),
-    ].filter((c): c is string => Boolean(c));
+    const resolved = resolveRecordingSegmentMediaPath({
+      matchId: sessRow.match_id,
+      expectedHalf: sessRow.half,
+      session: {
+        id: sessRow.id,
+        matchId: sessRow.match_id,
+        half: sessRow.half,
+        outputDirectory: sessRow.output_directory,
+        sessionDirectory: sessRow.session_directory,
+        matchDirectory: sessRow.match_directory,
+        storageLayoutVersion: Number(sessRow.storage_layout_version ?? 1),
+      },
+      segment: {
+        id: segRow.id,
+        sessionId: segRow.session_id,
+        matchId: segRow.match_id,
+        segmentIndex: segRow.segment_index,
+        filePath: segRow.file_path,
+        relativeMediaPath: segRow.relative_media_path,
+        originalFileName: segRow.original_file_name,
+        displayFileName: segRow.display_file_name,
+      },
+      extraAllowedDirs: input.extraAllowedDirs,
+    });
 
-    for (const c of candidates) {
-      try {
-        const confined = canonicalizeAndContainPath(c, allowedRoots, {
-          requireExists: true,
-          requireDirectory: true,
-          allowEqualRoot: false,
-        });
-        return { resolvedPath: confined, exists: true };
-      } catch {
-        // try next
+    if (!resolved.resolvedPath.toLowerCase().endsWith('.mp4')) {
+      throw new MediaPathError(
+        'MEDIA_PATH_SECURITY_VIOLATION',
+        'Only local .mp4 recording segments may be opened for playback.'
+      );
+    }
+
+    return {
+      resolvedPath: resolved.resolvedPath,
+      sessionDirectory: resolved.sessionDirectory,
+      storageLayoutVersion: resolved.storageLayoutVersion >= 2 ? 2 : 1,
+      resolutionStrategy: resolved.resolutionStrategy,
+      matchId: sessRow.match_id,
+      sessionId: sessRow.id,
+      segmentId: segRow.id,
+    };
+  }
+
+  // Fallback for direct confined .mp4 path when not matched to a DB segment row
+  if (input.filePath) {
+    if (input.filePath.includes('\0') || containsTraversalSegments(input.filePath)) {
+      throw new MediaPathError(
+        'MEDIA_PATH_SECURITY_VIOLATION',
+        'Security block: recording segment path contains prohibited traversal or null bytes.'
+      );
+    }
+    const confined = canonicalizeAndContainPath(input.filePath, allowedRoots, {
+      requireExists: true,
+      requireFile: true,
+      allowEqualRoot: false,
+    });
+    if (!confined.toLowerCase().endsWith('.mp4')) {
+      throw new MediaPathError(
+        'MEDIA_PATH_SECURITY_VIOLATION',
+        'Only local .mp4 recording segments may be opened for playback.'
+      );
+    }
+    return {
+      resolvedPath: confined,
+      sessionDirectory: path.dirname(confined),
+      storageLayoutVersion: 1,
+      resolutionStrategy: 'confined_direct_path',
+      matchId: input.matchId ?? '',
+      sessionId: input.sessionId ?? '',
+    };
+  }
+
+  throw new MediaPathError(
+    'MEDIA_FILE_NOT_FOUND',
+    'Recording segment file could not be located on disk. Recording metadata has been preserved.'
+  );
+}
+
+/**
+ * Resolves a trusted folder path strictly by semantic kind + optional matchId/sessionId.
+ * Renderer NEVER supplies raw filesystem paths to open in Windows Explorer.
+ *
+ * Never moves, deletes, or auto-creates historical match/session recording directories.
+ */
+export function resolveTrustedFolderPath(input: {
+  kind: TrustedFolderKind;
+  matchId?: string;
+  sessionId?: string;
+}): TrustedFolderResolutionResult {
+  const appStorageRoot = resolveAppStorageRoot();
+  const legacyRecordingsRoot = resolveLegacyRecordingsRoot();
+  const allowedRoots = getAuthoritativeStorageRoots();
+
+  if (input.kind === 'storage_root') {
+    fs.mkdirSync(appStorageRoot, { recursive: true });
+    const real = canonicalizeFilesystemPath(appStorageRoot);
+    return {
+      resolvedPath: real,
+      folderPath: real,
+      exists: fs.existsSync(real),
+      storageLayoutVersion: STRUCTURED_STORAGE_LAYOUT_VERSION,
+      strategy: 'app_storage_root',
+    };
+  }
+
+  if (input.kind === 'legacy_recordings_root') {
+    fs.mkdirSync(legacyRecordingsRoot, { recursive: true });
+    const real = canonicalizeFilesystemPath(legacyRecordingsRoot);
+    return {
+      resolvedPath: real,
+      folderPath: real,
+      exists: fs.existsSync(real),
+      storageLayoutVersion: LEGACY_STORAGE_LAYOUT_VERSION,
+      strategy: 'legacy_recordings_root',
+    };
+  }
+
+  // Session-scoped resolution (handles BOTH Legacy v1 and Structured v2 deterministically)
+  if (input.sessionId) {
+    const sessionStorage = resolveRecordingSessionStorage({
+      sessionId: input.sessionId,
+      matchId: input.matchId,
+    });
+
+    if (input.kind === 'diagnostics') {
+      // For Structured v2, check {MatchDir}/Diagnostics first; for Legacy v1, session dir holds diagnostics-summary.json
+      const v2Root = getStructuredMatchRootDir(sessionStorage.matchId);
+      if (v2Root) {
+        const v2Diag = path.join(v2Root, 'Diagnostics');
+        if (fs.existsSync(v2Diag)) {
+          const confined = canonicalizeAndContainPath(v2Diag, allowedRoots, {
+            requireExists: true,
+            requireDirectory: true,
+            allowEqualRoot: false,
+          });
+          return {
+            resolvedPath: confined,
+            folderPath: confined,
+            exists: true,
+            storageLayoutVersion: 2,
+            strategy: 'v2_match_diagnostics',
+            matchId: sessionStorage.matchId,
+            sessionId: sessionStorage.sessionId,
+            manifestPath: sessionStorage.manifestPath,
+            manifestExists: sessionStorage.manifestExists,
+            existingSegmentCount: sessionStorage.existingSegmentCount,
+            expectedSegmentCount: sessionStorage.expectedSegmentCount,
+            missingMediaFiles: sessionStorage.missingMediaFiles,
+          };
+        }
       }
     }
-    throw new MediaPathError('MEDIA_FILE_NOT_FOUND', 'Recording session directory does not exist on disk.');
+
+    if (!sessionStorage.directoryExists || !sessionStorage.resolvedDirectory) {
+      throw new MediaPathError(
+        'MEDIA_FILE_NOT_FOUND',
+        `Physical recording folder for session "${sessionStorage.sessionId}" is missing on disk. Recording metadata in SQLite has been preserved untouched.`,
+        {
+          sessionId: sessionStorage.sessionId,
+          matchId: sessionStorage.matchId,
+          storageLayoutVersion: sessionStorage.storageLayoutVersion,
+          missingMediaFiles: sessionStorage.missingMediaFiles,
+        }
+      );
+    }
+
+    const confined = canonicalizeAndContainPath(sessionStorage.resolvedDirectory, allowedRoots, {
+      requireExists: true,
+      requireDirectory: true,
+      allowEqualRoot: false,
+    });
+
+    return {
+      resolvedPath: confined,
+      folderPath: confined,
+      exists: true,
+      storageLayoutVersion: sessionStorage.storageLayoutVersion,
+      strategy: sessionStorage.resolutionStrategy,
+      matchId: sessionStorage.matchId,
+      sessionId: sessionStorage.sessionId,
+      manifestPath: sessionStorage.manifestPath,
+      manifestExists: sessionStorage.manifestExists,
+      existingSegmentCount: sessionStorage.existingSegmentCount,
+      expectedSegmentCount: sessionStorage.expectedSegmentCount,
+      missingMediaFiles: sessionStorage.missingMediaFiles,
+    };
   }
 
   if (!input.matchId) {
@@ -1495,10 +2110,45 @@ export function resolveTrustedFolderPath(input: {
   }
 
   const folders = getMatchStorageFoldersInfo(input.matchId);
-  const map: Record<Exclude<TrustedFolderKind, 'storage_root' | 'legacy_recordings_root'>, { dir: string | null; exists: boolean }> = {
+  const layoutVer: 1 | 2 = folders.storageLayoutVersion >= 2 ? 2 : 1;
+
+  if (input.kind === 'career_root') {
+    if (!folders.careerDirectory || !fs.existsSync(folders.careerDirectory)) {
+      throw new MediaPathError(
+        'MEDIA_FILE_NOT_FOUND',
+        'Career Mode storage folder does not exist yet on disk for this match.'
+      );
+    }
+    const confined = canonicalizeAndContainPath(folders.careerDirectory, allowedRoots, {
+      requireExists: true,
+      requireDirectory: true,
+      allowEqualRoot: false,
+    });
+    return {
+      resolvedPath: confined,
+      folderPath: confined,
+      exists: true,
+      storageLayoutVersion: layoutVer,
+      strategy: 'match_career_root',
+      matchId: input.matchId,
+    };
+  }
+
+  const map: Record<
+    Exclude<TrustedFolderKind, 'storage_root' | 'legacy_recordings_root' | 'career_root'>,
+    { dir: string | null; exists: boolean }
+  > = {
     match: { dir: folders.matchDirectory, exists: folders.matchFolderExists },
     first_half: { dir: folders.firstHalfDirectory, exists: folders.firstHalfExists },
     second_half: { dir: folders.secondHalfDirectory, exists: folders.secondHalfExists },
+    session: {
+      dir: folders.firstHalfExists
+        ? folders.firstHalfDirectory
+        : folders.secondHalfExists
+          ? folders.secondHalfDirectory
+          : folders.matchDirectory,
+      exists: folders.firstHalfExists || folders.secondHalfExists || folders.matchFolderExists,
+    },
     evidence: { dir: folders.evidenceFramesDirectory, exists: folders.evidenceFramesExists },
     ai_analysis: { dir: folders.aiAnalysisDirectory, exists: folders.aiAnalysisExists },
     diagnostics: { dir: folders.diagnosticsDirectory, exists: folders.diagnosticsExists },
@@ -1508,7 +2158,7 @@ export function resolveTrustedFolderPath(input: {
   if (!selected?.dir || !selected.exists) {
     throw new MediaPathError(
       'MEDIA_FILE_NOT_FOUND',
-      `The "${input.kind.replace(/_/g, ' ')}" folder does not exist yet for this match.`
+      `The "${input.kind.replace(/_/g, ' ')}" recording folder does not exist on disk for this match. Recording metadata in SQLite has been preserved untouched.`
     );
   }
 
@@ -1517,7 +2167,14 @@ export function resolveTrustedFolderPath(input: {
     requireDirectory: true,
     allowEqualRoot: false,
   });
-  return { resolvedPath: confined, exists: true };
+  return {
+    resolvedPath: confined,
+    folderPath: confined,
+    exists: true,
+    storageLayoutVersion: layoutVer,
+    strategy: `match_${input.kind}_folder`,
+    matchId: input.matchId,
+  };
 }
 
 /**

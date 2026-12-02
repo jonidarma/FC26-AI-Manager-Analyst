@@ -8,8 +8,10 @@ import type {
   MatchRecord,
   MatchSessionWithSegments,
   MatchStorageFoldersInfo,
+  OpenRecordingSegmentRequest,
   TrustedFolderKind,
 } from '../types/domain';
+import { formatActionableErrorMessage } from '../../shared/ipcContracts';
 
 const FEEDBACK_LABELS: Record<FeedbackChoice, string> = {
   applied_all: 'Applied all recommendations',
@@ -66,6 +68,7 @@ export function MatchHistoryView() {
   const [foldersByMatch, setFoldersByMatch] = useState<
     Record<string, MatchStorageFoldersInfo | undefined>
   >({});
+  const [pendingDesktopAction, setPendingDesktopAction] = useState<string | null>(null);
 
   const isNativeElectron = capabilities?.environment === 'electron-native';
 
@@ -184,11 +187,16 @@ export function MatchHistoryView() {
     }
   }
 
-  async function handleOpenSegment(filePath: string) {
+  async function handleOpenSegment(request: OpenRecordingSegmentRequest) {
+    const actionKey = `open-seg:${request.segmentId ?? request.filePath ?? ''}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
-      await desktopBridge.openRecordingSegment(filePath);
+      await desktopBridge.openRecordingSegment(request);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to open recording segment');
+      notify('error', formatActionableErrorMessage(err, 'Failed to open recording segment.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
@@ -196,6 +204,9 @@ export function MatchHistoryView() {
     kind: TrustedFolderKind,
     opts?: { matchId?: string; sessionId?: string }
   ) {
+    const actionKey = `open-folder:${kind}:${opts?.matchId ?? ''}:${opts?.sessionId ?? ''}`;
+    if (pendingDesktopAction === actionKey) return;
+    setPendingDesktopAction(actionKey);
     try {
       await desktopBridge.openTrustedFolder({
         kind,
@@ -203,7 +214,9 @@ export function MatchHistoryView() {
         sessionId: opts?.sessionId,
       });
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to open recording folder');
+      notify('error', formatActionableErrorMessage(err, 'Failed to open recording folder.'));
+    } finally {
+      setPendingDesktopAction((cur) => (cur === actionKey ? null : cur));
     }
   }
 
@@ -413,10 +426,11 @@ export function MatchHistoryView() {
                             {isNativeElectron && folderInfo?.matchFolderExists && (
                               <button
                                 type="button"
+                                disabled={pendingDesktopAction === `open-folder:match:${m.id}:`}
                                 onClick={() =>
                                   void handleOpenTrustedFolder('match', { matchId: m.id })
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-emerald-500/50 text-[#D7DDE7] disabled:opacity-50"
                               >
                                 <FolderOpen className="w-3 h-3" />
                                 Open Match Folder
@@ -425,10 +439,13 @@ export function MatchHistoryView() {
                             {isNativeElectron && folderInfo?.firstHalfExists && (
                               <button
                                 type="button"
+                                disabled={
+                                  pendingDesktopAction === `open-folder:first_half:${m.id}:`
+                                }
                                 onClick={() =>
                                   void handleOpenTrustedFolder('first_half', { matchId: m.id })
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7] disabled:opacity-50"
                               >
                                 <FolderOpen className="w-3 h-3" />
                                 Open First Half Folder
@@ -437,10 +454,13 @@ export function MatchHistoryView() {
                             {isNativeElectron && folderInfo?.secondHalfExists && (
                               <button
                                 type="button"
+                                disabled={
+                                  pendingDesktopAction === `open-folder:second_half:${m.id}:`
+                                }
                                 onClick={() =>
                                   void handleOpenTrustedFolder('second_half', { matchId: m.id })
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7] disabled:opacity-50"
                               >
                                 <FolderOpen className="w-3 h-3" />
                                 Open Second Half Folder
@@ -510,6 +530,10 @@ export function MatchHistoryView() {
                             {isNativeElectron && (sess.outputDirectory || sess.sessionDirectory) && (
                               <button
                                 type="button"
+                                disabled={
+                                  pendingDesktopAction ===
+                                  `open-folder:${sess.half === 'second_half' ? 'second_half' : 'first_half'}:${sess.matchId}:${sess.id}`
+                                }
                                 onClick={() =>
                                   void handleOpenTrustedFolder(
                                     sess.half === 'second_half' ? 'second_half' : 'first_half',
@@ -519,7 +543,7 @@ export function MatchHistoryView() {
                                     }
                                   )
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/[0.12] hover:border-white/[0.25] text-[#D7DDE7] disabled:opacity-50"
                               >
                                 <FolderOpen className="w-3.5 h-3.5" />
                                 Folder
@@ -589,10 +613,20 @@ export function MatchHistoryView() {
                                   (seg.status === 'finalized' || seg.status === 'recovered') && (
                                     <button
                                       type="button"
-                                      onClick={() => void handleOpenSegment(seg.filePath)}
-                                      className="px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/60 text-white text-[11px]"
+                                      disabled={pendingDesktopAction === `open-seg:${seg.id}`}
+                                      onClick={() =>
+                                        void handleOpenSegment({
+                                          segmentId: seg.id,
+                                          sessionId: sess.id,
+                                          matchId: sess.matchId,
+                                          filePath: seg.filePath,
+                                        })
+                                      }
+                                      className="px-2 py-0.5 rounded border border-white/[0.12] hover:border-emerald-500/60 text-white text-[11px] disabled:opacity-50"
                                     >
-                                      Play MP4
+                                      {pendingDesktopAction === `open-seg:${seg.id}`
+                                        ? 'Opening...'
+                                        : 'Play MP4'}
                                     </button>
                                   )}
                               </div>
